@@ -606,6 +606,9 @@ def serve(config_yaml_path: str, logging_yaml_path: str) -> None:
     max_cuts = int(config_yaml["qcxt"].get("max_cuts", 3))
     fidelity_threshold = float(config_yaml["qcxt"].get("fidelity_threshold", 0.96))
     min_partition_ratio = float(config_yaml["qcxt"].get("min_partition_ratio", 0.0))
+    max_non_clifford_qubits = int(
+        config_yaml["qcxt"].get("max_non_clifford_qubits", 12)
+    )
 
     # create the gRPC server
     server = grpc.server(
@@ -618,6 +621,7 @@ def serve(config_yaml_path: str, logging_yaml_path: str) -> None:
             max_cuts=max_cuts,
             fidelity_threshold=fidelity_threshold,
             min_partition_ratio=min_partition_ratio,
+            max_non_clifford_qubits=max_non_clifford_qubits,
         ),
         server,
     )

@@ -63,6 +63,8 @@ message ReqQcxtPreProcessRequest {
     string device_info = 2;
     uint32 shots = 3;
     repeated string basis_gates = 4;
+    string operators = 5;   // e.g. "[[\"X 0 X 1\", 1.5], [\"Y 0 Z 1\", 1.2]]"
+    repeated uint32 mapping_list = 6;   // e.g. [2, 1, 0, 3] : means logical qubit 0 mapped into physical qubit 2
 }
 
 message ReqQcxtPreProcessResponse {

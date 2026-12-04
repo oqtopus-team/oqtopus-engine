@@ -10,4 +10,5 @@ proto: # Settings for gRPC server
 qcxt:
   max_cuts: ${MAX_CUTS, 3} # Maximum number of cuts. If max_cuts = k, then at most 4^k subcircuits will be generated.
   fidelity_threshold: ${FIDELITY_THRESHOLD, 0.96} # Fidelity threshold for forced cuts
-  min_partition_ratio: ${MIN_PARTITION_RATIO, 0.0} # Minimum partition ratio for barance constraint.
+  min_partition_ratio: ${MIN_PARTITION_RATIO, 0.0} # Minimum partition ratio for balance constraint.
+  max_non_clifford_qubits: ${MAX_NON_CLIFFORD_QUBITS, 12} # Maximum number of qubits of a non-Clifford circuit to cut.

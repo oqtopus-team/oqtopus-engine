@@ -50,7 +50,7 @@ def _build_child_job(
     """Create an internal sampling child job for a single measurement circuit.
 
     Returns:
-        A sampling child job derived from the estimation parent job with qCxt function.
+        A sampling child job derived from the estimation parent job with qCxT function.
 
     """
     child_transpile_result = deepcopy(transpile_result) if transpile_result else None
@@ -126,11 +126,18 @@ class QcxtStep(Step):
     ) -> tuple[bool, str | None]:
         """Check if pre_process should be skipped.
 
+        Args:
+            gctx: Global context containing device information.
+            jctx: Job context.
+            job: Job to check.
+
         Returns:
-            (should_skip, message): Should skip and optional message
+            A tuple of (should_skip, message) where should_skip indicates whether
+            pre_process should be skipped, and message is an optional explanation.
 
         Raises:
-            ValueError: If qcxt is set while qCxT is disabled.
+            ValueError: If qcxt is set while qCxT is disabled, or if required
+                device information or job parameters are missing.
 
         """
         if not self._enable_qcxt:
@@ -150,11 +157,15 @@ class QcxtStep(Step):
             message = "job.program is None or empty."
             raise ValueError(message)
 
+        if job.operator is None:
+            message = "the operator is not specified in the job."
+            raise ValueError(message)
+
         if job.job_type != "estimation":
             return True, "job_type is not 'estimation', skipping pre_process."
 
         if job.mitigation_info.get("qcxt", False) is False:
-            return True, "qcxt is not designated, skipping pre_process."
+            return True, "qCxT is not requested for this job, skipping pre_process."
 
         if QCXT_CHILD_INDEX_KEY in jctx:
             return True, "qCxT child skips pre_process body."
@@ -175,7 +186,7 @@ class QcxtStep(Step):
         to form the final result.
 
         Returns:
-            StepResult: SPLIT_FOR_JOIN with child jobs for qcxt parents;
+            StepResult: SPLIT_FOR_JOIN with child jobs for qCxT parents;
                 NONE for all other cases.
 
         Raises:
@@ -194,11 +205,26 @@ class QcxtStep(Step):
             program = job.transpile_result.transpiled_program
         else:
             program = job.program[0]  # type: ignore[index]
+
+        if job.transpile_result:
+            virtual_physical_mapping = job.transpile_result.virtual_physical_mapping[
+                "qubit_mapping"
+            ]
+            sorted_vpm = sorted(
+                virtual_physical_mapping.items(),
+                key=lambda item: int(item[0]),
+            )
+            mapping_list = [item[1] for item in sorted_vpm]
+        else:
+            mapping_list = []
+
         request = mitigator_pb2.ReqQcxtPreProcessRequest(  # type: ignore[attr-defined]
             program=program,
             device_info=gctx.device.device_info,  # type: ignore[union-attr]
             shots=job.shots,
             basis_gates=self._basis_gates,
+            operators=str([(op.pauli, op.coeff) for op in job.operator]),  # type: ignore[union-attr]
+            mapping_list=mapping_list,
         )
         logger.info(
             "ReqQcxtPreProcess request",
@@ -278,7 +304,7 @@ class QcxtStep(Step):
         jctx: JobContext,
         job: Job,
     ) -> StepResult:
-        """Signal JOIN for qcxt split children; NONE for all other jobs.
+        """Signal JOIN for qCxT split children; NONE for all other jobs.
 
         Returns:
             StepResult: JOIN directive for split children; NONE otherwise.
@@ -286,7 +312,7 @@ class QcxtStep(Step):
         """
         if QCXT_CHILD_INDEX_KEY in jctx:
             logger.debug(
-                "qcxt split child reaching join point",
+                "qCxT split child reaching join point",
                 extra={"job_id": job.job_id, "job_type": job.job_type},
             )
             # This child has no job repository record of its own (see

@@ -1,10 +1,14 @@
-from unittest.mock import MagicMock, patch
-
 import pytest
 from qiskit import QuantumCircuit  # type: ignore[import-untyped]
 
 from oqtopus_engine_mitigator.qcxt.device import DeviceData
-from oqtopus_engine_mitigator.qcxt.solver import CutSelector
+from oqtopus_engine_mitigator.qcxt.solver import (
+    _CutProblem,
+    CutSelector,
+    CutSettings,
+    _CxEdge,
+    select_cuts,
+)
 
 
 def make_device(*, two_qubit_fidelities: dict[tuple[int, int], float]) -> DeviceData:
@@ -16,64 +20,20 @@ def make_device(*, two_qubit_fidelities: dict[tuple[int, int], float]) -> Device
     )
 
 
-def test_circuit_to_graph_only_cx_becomes_edges():
-    # Test that the circuit_to_graph method converts a circuit into a NetworkX graph.
-    device = make_device(two_qubit_fidelities={(0, 1): 0.98, (1, 2): 0.97})
-    selector = CutSelector(
-        device, max_cuts=3, cut_fidelity_threshold=0.96, min_partition_ratio=0.0
-    )
-    qc = QuantumCircuit(3)
-    qc.h(0)
-    qc.x(1)
-    qc.cx(0, 1)
-    qc.cx(1, 2)
-
-    graph = selector.circuit_to_graph(qc)
-
-    assert graph.number_of_nodes() == 3
-    assert graph.number_of_edges() == 2
-    edges = {
-        (control, target): attrs
-        for control, target, _key, attrs in graph.edges(keys=True, data=True)
-    }
-    # Only cx gates become edges; h and x are skipped.
-    assert set(edges) == {(0, 1), (1, 2)}
-    assert edges[0, 1]["fidelity"] == pytest.approx(0.98)
-    assert edges[1, 2]["fidelity"] == pytest.approx(0.97)
-    # h and x are skipped; the two cx gates are at index 2 and 3 in circuit.data.
-    assert edges[0, 1]["instruction_index"] == 2
-    assert edges[1, 2]["instruction_index"] == 3
-
-
-def test_solve_no_cut_when_all_fidelity_high():
-    # Test that the solve method returns no cuts when all fidelities are above the threshold.
-    device = make_device(two_qubit_fidelities={(0, 1): 0.99, (1, 2): 0.98})
-    selector = CutSelector(
-        device, max_cuts=3, cut_fidelity_threshold=0.96, min_partition_ratio=0.0
-    )
-    qc = QuantumCircuit(3)
-    qc.cx(0, 1)
-    qc.cx(1, 2)
-
-    cuts = selector.solve(selector.circuit_to_graph(qc))
-
-    assert cuts == []
-
-
 def test_solve_truncates_low_fidelity_cuts_to_max_cuts():
-    # Test that the solve method truncates the selected cuts to respect the max_cuts parameter.
     device = make_device(
         two_qubit_fidelities={(0, 1): 0.90, (1, 2): 0.85, (0, 2): 0.80},
     )
     selector = CutSelector(
-        device, max_cuts=2, cut_fidelity_threshold=0.96, min_partition_ratio=0.0
+        device,
+        CutSettings(max_cuts=2, fidelity_threshold=0.96, min_partition_ratio=0.0),
     )
     qc = QuantumCircuit(3)
     qc.cx(0, 1)
     qc.cx(1, 2)
     qc.cx(0, 2)
 
-    cuts = selector.solve(selector.circuit_to_graph(qc))
+    cuts = selector.solve(selector.circuit_to_graph(qc, {0, 1, 2}))
 
     # Only max_cuts (=2) cuts remain.
     assert len(cuts) == 2
@@ -83,25 +43,74 @@ def test_solve_truncates_low_fidelity_cuts_to_max_cuts():
     assert all(cut.fidelity != pytest.approx(0.90) for cut in cuts)
 
 
-def test_solve_falls_back_when_milp_fails():
-    # Test that the solve method falls back to a heuristic when the MILP solver fails.
-    device = make_device(
-        two_qubit_fidelities={(0, 1): 0.96, (1, 2): 0.80, (0, 2): 0.99},
-    )
+def test_solve_sets_cx_index_to_cx_ordinal():
+    device = make_device(two_qubit_fidelities={(0, 1): 0.90, (1, 2): 0.99})
     selector = CutSelector(
-        device, max_cuts=2, cut_fidelity_threshold=0.96, min_partition_ratio=0.0
+        device,
+        CutSettings(max_cuts=1, fidelity_threshold=0.96, min_partition_ratio=0.0),
     )
     qc = QuantumCircuit(3)
-    qc.cx(0, 1)
+    qc.h(0)
     qc.cx(1, 2)
-    qc.cx(0, 2)
-    graph = selector.circuit_to_graph(qc)
+    qc.cx(0, 1)
+    graph = selector.circuit_to_graph(qc, {0, 1, 2})
+    # The graph lists the edges by node, so the second CX comes first.
+    assert [key for _, _, key in graph.edges(keys=True)] == [1, 0]
 
-    failed_result = MagicMock(success=False, message="mip infeasible")
-    with patch("oqtopus_engine_mitigator.qcxt.solver.milp", return_value=failed_result):
-        cuts = selector.solve(graph)
+    cuts = selector.solve(graph)
 
-    # Fallback selects lowest-fidelity edges up to max_cuts; both edges are cut.
-    assert len(cuts) == 2
-    assert sorted((cut.control, cut.target) for cut in cuts) == [(0, 1), (1, 2)]
-    assert sorted(cut.fidelity for cut in cuts) == pytest.approx([0.80, 0.96])
+    assert len(cuts) == 1
+    assert (cuts[0].control, cuts[0].target) == (0, 1)
+    assert cuts[0].cx_index == 1
+    assert cuts[0].instruction_index == 2
+
+
+def test_select_cuts_cuts_high_fidelity_cx_to_balance_partitions():
+    problem = _CutProblem(
+        qubit_fidelities=dict.fromkeys(range(4), 0.999),
+        edges=(
+            _CxEdge(
+                control=0, target=1, fidelity=0.99, instruction_index=0, cx_index=0
+            ),
+            _CxEdge(
+                control=1, target=2, fidelity=0.99, instruction_index=1, cx_index=1
+            ),
+            _CxEdge(
+                control=2, target=3, fidelity=0.99, instruction_index=2, cx_index=2
+            ),
+        ),
+        settings=CutSettings(
+            max_cuts=3, fidelity_threshold=0.96, min_partition_ratio=0.4
+        ),
+    )
+
+    cuts = select_cuts(problem)
+
+    # Only the split {0, 1} | {2, 3} needs a single cut.
+    assert [(cut.control, cut.target) for cut in cuts] == [(1, 2)]
+
+
+def test_select_cuts_falls_back_to_lowest_fidelity_cuts_when_infeasible():
+    problem = _CutProblem(
+        qubit_fidelities=dict.fromkeys(range(4), 0.999),
+        edges=(
+            _CxEdge(
+                control=0, target=1, fidelity=0.99, instruction_index=0, cx_index=0
+            ),
+            _CxEdge(
+                control=1, target=2, fidelity=0.97, instruction_index=1, cx_index=1
+            ),
+            _CxEdge(
+                control=2, target=3, fidelity=0.98, instruction_index=2, cx_index=2
+            ),
+        ),
+        # No partition holds more than half of the total fidelity on both sides.
+        settings=CutSettings(
+            max_cuts=2, fidelity_threshold=0.96, min_partition_ratio=0.6
+        ),
+    )
+
+    cuts = select_cuts(problem)
+
+    # The worst max_cuts (=2) edges are cut even though none is below the threshold.
+    assert [(cut.control, cut.target) for cut in cuts] == [(1, 2), (2, 3)]
