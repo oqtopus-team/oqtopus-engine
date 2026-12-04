@@ -158,6 +158,8 @@ async def test_pre_process_splits_into_children(step: QcxtStep) -> None:
     assert request.device_info == DUMMY_DEVICE_INFO
     assert request.shots == DUMMY_SHOTS
     assert list(request.basis_gates) == DUMMY_BASIS_GATES
+    assert request.operators == str([(op.pauli, op.coeff) for op in job.operator])
+    assert request.mapping_list == []
 
     assert result.directive == PipelineDirective.SPLIT_FOR_JOIN
     assert result.child_jobs is not None
@@ -209,6 +211,8 @@ async def test_pre_process_uses_transpiled_program_and_updates_children(
 
     request = step._stub.ReqQcxtPreProcess.call_args.args[0]
     assert request.program == DUMMY_TRANSPILE_RESULT.transpiled_program
+    assert request.operators == str([(op.pauli, op.coeff) for op in job.operator])
+    assert request.mapping_list == [2, 0]
 
     assert result.child_jobs is not None
     for i, child in enumerate(result.child_jobs):

@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Self
+from functools import cached_property
+from typing import TYPE_CHECKING, Self
 
 import networkx as nx  # type: ignore[import-untyped]
 import numpy as np
@@ -24,19 +25,51 @@ logger = logging.getLogger(__name__)
 _MIN_ERROR_RATE = 1e-9
 _BINARY_THRESHOLD = 0.5
 
-# Define type aliases for NetworkX graph nodes and edges with fidelity attributes.
-type Node = tuple[int, dict[str, Any]]  # (node_id, attributes)
-type Edge = tuple[int, int, int, dict[str, Any]]  # (control, target, key, attributes)
+
+@dataclass(frozen=True)
+class CutSettings:
+    """Settings of the cut selection.
+
+    Attributes:
+        max_cuts: Maximum number of cuts allowed.
+        fidelity_threshold: Fidelity threshold below which cuts are forced.
+        min_partition_ratio: Minimum ratio of total node fidelity for partitioning.
+
+    """
+
+    max_cuts: int
+    fidelity_threshold: float
+    min_partition_ratio: float
 
 
 @dataclass(frozen=True)
-class SelectedCut:
-    """Class to represent a selected CX gate to be cut in the quantum circuit.
+class _CxEdge:
+    """One CX gate as the MIP input.
 
     Attributes:
         control: The control qubit index of the CX gate.
         target: The target qubit index of the CX gate.
-        edge_key: The unique key identifying the edge in the graph.
+        fidelity: The fidelity of the CX gate.
+        instruction_index: The index of the instruction in the original circuit.
+        cx_index: The 0-based ordinal of the CX gate among the CX gates.
+
+    """
+
+    control: int
+    target: int
+    fidelity: float
+    instruction_index: int
+    cx_index: int
+
+
+@dataclass(frozen=True)
+class SelectedCut:
+    """One CX gate selected to be cut.
+
+    Attributes:
+        control: The control qubit index of the CX gate.
+        target: The target qubit index of the CX gate.
+        cx_index: The 0-based ordinal of the CX gate among the CX gates.
         fidelity: The fidelity of the CX gate.
         instruction_index: The index of the instruction in the original circuit.
 
@@ -44,68 +77,60 @@ class SelectedCut:
 
     control: int
     target: int
-    edge_key: int
+    cx_index: int
     fidelity: float
     instruction_index: int
 
     @classmethod
-    def from_edge(cls, edge_index: int, edge: Edge) -> Self:
-        """Create a SelectedCut instance from a graph edge.
-
-        Args:
-            edge_index: The index of the edge in the graph.
-            edge: A tuple representing the edge in the graph.
+    def from_edge(cls, edge: _CxEdge) -> Self:
+        """Create the cut of a CX edge.
 
         Returns:
-            A SelectedCut instance representing the edge.
+            A SelectedCut with the fields of the edge.
 
         """
-        control, target, _key, attrs = edge
         return cls(
-            control=control,
-            target=target,
-            edge_key=edge_index,
-            fidelity=attrs["fidelity"],
-            instruction_index=attrs["instruction_index"],
+            control=edge.control,
+            target=edge.target,
+            cx_index=edge.cx_index,
+            fidelity=edge.fidelity,
+            instruction_index=edge.instruction_index,
         )
 
 
 @dataclass(frozen=True)
-class CutContext:
-    """Context for the cut selection problem, encapsulating the graph and parameters.
+class _CutProblem:
+    """Input of the cut selection problem and the column layout of its MIP variables.
 
     Attributes:
-        nodes: Tuple of graph nodes with their attributes.
-        edges: Tuple of graph edges with their attributes.
-        max_cuts: Maximum number of cuts allowed.
-        cut_fidelity_threshold: Fidelity threshold below which cuts are forced.
-        min_partition_ratio: Minimum ratio of total node fidelity for partitioning.
+        qubit_fidelities: Fidelity of each qubit, in the order of the x variables.
+        edges: CX gates, in the order of the z variables.
+        settings: Settings of the cut selection.
 
     """
 
-    nodes: tuple[Node, ...]
-    edges: tuple[Edge, ...]
-    max_cuts: int
-    cut_fidelity_threshold: float
-    min_partition_ratio: float
+    qubit_fidelities: dict[int, float]
+    edges: tuple[_CxEdge, ...]
+    settings: CutSettings
+
+    @cached_property
+    def x_cols(self) -> dict[int, int]:
+        """Column of the partition variable x of each qubit."""
+        return {qubit: col for col, qubit in enumerate(self.qubit_fidelities)}
 
     @property
-    def n_nodes(self) -> int:
-        """Number of nodes in the graph."""
-        return len(self.nodes)
+    def z_cols(self) -> range:
+        """Columns of the cut variables z, in the order of edges."""
+        start = len(self.qubit_fidelities)
+        return range(start, start + len(self.edges))
 
     @property
-    def n_edges(self) -> int:
-        """Number of edges in the graph."""
-        return len(self.edges)
-
-    @property
-    def n_vars(self) -> int:
+    def num_vars(self) -> int:
         """Total number of MIP variables."""
-        return self.n_nodes + self.n_edges
+        return len(self.qubit_fidelities) + len(self.edges)
 
-    def low_fidelity_edges(self) -> list[int]:
-        """Edge indices whose fidelity is below the cut_fidelity_threshold.
+    def low_fidelity_edge_indices(self) -> list[int]:
+        """Edge indices whose fidelity is below the fidelity_threshold.
 
         Returns:
             A list of edge indices (no fidelity-based ordering).
@@ -114,21 +139,18 @@ class CutContext:
         return [
             k
             for k, edge in enumerate(self.edges)
-            if edge[3]["fidelity"] < self.cut_fidelity_threshold
+            if edge.fidelity < self.settings.fidelity_threshold
         ]
 
-    def take_lowest_fidelity_edges(self, edge_indices: list[int]) -> list[int]:
+    def take_lowest_fidelity_edge_indices(self, edge_indices: list[int]) -> list[int]:
         """Sort edge indices by fidelity and return the lowest ones up to max_cuts.
 
-        Args:
-            edge_indices: List of edge indices to consider.
-
         Returns:
-            A list of edge indices sorted by fidelity, limited to max_cuts.
+            The edge indices sorted by fidelity, limited to max_cuts.
 
         """
-        sorted_edges = sorted(edge_indices, key=lambda k: self.edges[k][3]["fidelity"])
-        return sorted_edges[: self.max_cuts]
+        sorted_indices = sorted(edge_indices, key=lambda k: self.edges[k].fidelity)
+        return sorted_indices[: self.settings.max_cuts]
 
     def forced_cut_edge_indices(self) -> set[int]:
         """Select indices of edges that must be cut based on the fidelity threshold.
@@ -140,22 +162,25 @@ class CutContext:
             A set of edge indices that are forced to be cut.
 
         """
-        return set(self.take_lowest_fidelity_edges(self.low_fidelity_edges()))
+        return set(
+            self.take_lowest_fidelity_edge_indices(self.low_fidelity_edge_indices())
+        )
+
+    def fallback_cut_edge_indices(self) -> set[int]:
+        """Select indices of edges to cut when the MIP solver fails.
+
+        The worst max_cuts of all edges are cut, regardless of the threshold.
+
+        Returns:
+            A set of edge indices to cut as the fallback.
+
+        """
+        return set(self.take_lowest_fidelity_edge_indices(list(range(len(self.edges)))))
 
 
 @dataclass
-class ConstraintBuilder:
-    """Builder for constructing linear constraints in a sparse matrix format.
-
-    Attributes:
-        rows: List of row indices for non-zero entries in the constraint matrix.
-        cols: List of column indices for non-zero entries in the constraint matrix.
-        vals: List of values for non-zero entries in the constraint matrix.
-        lower: List of lower bounds for each constraint row.
-        upper: List of upper bounds for each constraint row.
-        row_count: Total number of constraint rows added.
-
-    """
+class _ConstraintBuilder:
+    """Linear constraints collected as COO triplets and the bounds of each row."""
 
     rows: list[int] = field(default_factory=list)
     cols: list[int] = field(default_factory=list)
@@ -192,256 +217,219 @@ class CutSelector:
     """Select CX gates to cut in a quantum circuit using a MIP formulation.
 
     Attributes:
-        device: An instance of DeviceData containing fidelity for qubits and gates.
-        max_cuts: Maximum number of cuts allowed.
-        cut_fidelity_threshold: Fidelity threshold below which cuts are forced.
-        min_partition_ratio: Minimum ratio of total node fidelity for partitioning.
+        device: Fidelities of the device qubits and couplings.
+        settings: Settings of the cut selection.
 
     """
 
-    def __init__(
-        self,
-        device: DeviceData,
-        *,
-        max_cuts: int,
-        cut_fidelity_threshold: float,
-        min_partition_ratio: float,
-    ) -> None:
+    def __init__(self, device: DeviceData, settings: CutSettings) -> None:
         self.device = device
-        self.max_cuts = max_cuts
-        self.cut_fidelity_threshold = cut_fidelity_threshold
-        self.min_partition_ratio = min_partition_ratio
+        self.settings = settings
 
-    def circuit_to_graph(self, circuit: QuantumCircuit) -> nx.MultiDiGraph:
-        """Convert a Qiskit QuantumCircuit to a directed multigraph.
+    def circuit_to_graph(
+        self, circuit: QuantumCircuit, qubits: set[int]
+    ) -> nx.MultiDiGraph:
+        """Build a graph with the given qubits as nodes and the CX gates as edges.
 
-        The graph nodes represent qubits, and edges represent CX gates.
-        Other gates such as single-qubit gates and other multi-qubit gates are ignored
-        for the purpose of cut selection.
-
-        Args:
-            circuit: QuantumCircuit object.
+        Gates other than CX are ignored.
 
         Returns:
-            A networkx MultiDiGraph representing the circuit.
+            The graph, with the fidelity on every node and edge.
 
         """
         graph = nx.MultiDiGraph()
 
-        # Add nodes for each qubit with their corresponding fidelities
-        for qid in self.device.one_qubit_fidelities:
-            graph.add_node(qid, fidelity=self.device.one_qubit_fidelities[qid])
+        # Nodes and edges use circuit qubit indices as the device qubit IDs.
+        for qubit in qubits:
+            graph.add_node(qubit, fidelity=self.device.one_qubit_fidelities[qubit])
 
-        # Add edges for each CX gate with their corresponding fidelities
-        # Mapping virtual qubits to physical qubits is the same as for nodes.
-        edge_key = 0
+        cx_index = 0
         for instruction_index, instruction in enumerate(circuit.data):
             if instruction.operation.name != "cx":
                 continue
-            ctrl_idx = circuit.find_bit(instruction.qubits[0]).index
-            tgt_idx = circuit.find_bit(instruction.qubits[1]).index
+            control = circuit.find_bit(instruction.qubits[0]).index
+            target = circuit.find_bit(instruction.qubits[1]).index
 
             graph.add_edge(
-                ctrl_idx,
-                tgt_idx,
-                key=edge_key,
-                gate="cx",
-                fidelity=self.device.two_qubit_fidelities[ctrl_idx, tgt_idx],
+                control,
+                target,
+                key=cx_index,
+                fidelity=self.device.two_qubit_fidelities[control, target],
                 instruction_index=instruction_index,
             )
-            edge_key += 1
+            cx_index += 1
 
         return graph
 
     def solve(self, graph: nx.MultiDiGraph) -> list[SelectedCut]:
-        """Select edges to cut by solving the MIP problem.
-
-        Args:
-            graph: A networkx MultiDiGraph representing the quantum circuit.
+        """Select the CX gates to cut by solving the MIP problem.
 
         Returns:
-            A list of SelectedCut objects representing the CX gates to cut.
+            The CX gates to cut.
 
         """
-        ctx = CutContext(
-            nodes=tuple(graph.nodes(data=True)),
-            edges=tuple(graph.edges(keys=True, data=True)),
-            max_cuts=self.max_cuts,
-            cut_fidelity_threshold=self.cut_fidelity_threshold,
-            min_partition_ratio=self.min_partition_ratio,
+        problem = _CutProblem(
+            qubit_fidelities={
+                qubit: data["fidelity"] for qubit, data in graph.nodes(data=True)
+            },
+            edges=tuple(
+                _CxEdge(
+                    control=control,
+                    target=target,
+                    fidelity=data["fidelity"],
+                    instruction_index=data["instruction_index"],
+                    cx_index=key,
+                )
+                for control, target, key, data in graph.edges(keys=True, data=True)
+            ),
+            settings=self.settings,
         )
-        logger.debug(
-            "The cut selection problem is being solved with the following parameters: "
-            "max_cuts=%d, cut_fidelity_threshold=%.4f, min_partition_ratio=%.4f",
-            self.max_cuts,
-            self.cut_fidelity_threshold,
-            self.min_partition_ratio,
-        )
-
-        # Worst-fidelity edges are forced to be cut up front
-        forced_cuts = ctx.forced_cut_edge_indices()
-        logger.debug(
-            "Forced cuts (below fidelity threshold): count=%d",
-            len(forced_cuts),
-        )
-
-        # Build the MIP objective function
-        objective, bounds = _build_objective_and_bounds(ctx, forced_cuts)
-
-        # Solve the MIP problem
-        result = milp(
-            c=objective,
-            constraints=_build_constraints(ctx),
-            integrality=np.ones(ctx.n_vars),
-            bounds=bounds,
-        )
-
-        # If the MIP solver fails, fall back to selecting cuts based on edge fidelity
-        if not result.success:
-            logger.debug(
-                "MIP solver failed with status %s."
-                "Falling back to lowest-fidelity cut selection up to max_cuts=%d.",
-                result.message,
-                ctx.max_cuts,
-            )
-            return _select_lowest_fidelity_cuts(ctx)
-
-        logger.debug("MIP solver succeeded with status %s.", result.message)
-
-        return _collect_cuts_from_solution(result, ctx)
+        return select_cuts(problem)
 
 
-def _build_objective_and_bounds(
-    ctx: CutContext, forced_cuts: set[int]
-) -> tuple[np.ndarray, Bounds]:
-    """Construct the objective function and variable bounds for the MIP problem.
-
-    Args:
-        ctx: CutContext containing edge information and fidelity threshold.
-        forced_cuts: Set of edge indices that are forced to be cut.
+def select_cuts(problem: _CutProblem) -> list[SelectedCut]:
+    """Select the CX gates to cut by solving the MIP problem.
 
     Returns:
-        A tuple containing objective function and variable bounds for MIP problem.
+        The CX gates to cut.
 
     """
-    objective = np.zeros(ctx.n_vars)
-    lower = np.zeros(ctx.n_vars)
-    upper = np.ones(ctx.n_vars)
+    # Worst-fidelity edges are forced to be cut up front.
+    forced_cuts = problem.forced_cut_edge_indices()
+    logger.debug(
+        "Forced cuts (below fidelity threshold): count=%d",
+        len(forced_cuts),
+    )
 
-    for k, edge in enumerate(ctx.edges):
-        cut_var_idx = ctx.n_nodes + k
-        if k in forced_cuts:
-            lower[cut_var_idx] = 1.0  # Pin z_k = 1 for forced cuts
-            continue
-        fidelity = edge[3]["fidelity"]
-        error_rate = max(1.0 - fidelity, _MIN_ERROR_RATE)
-        objective[cut_var_idx] = fidelity / error_rate
+    result = milp(
+        c=_build_objective(problem, forced_cuts),
+        constraints=_build_constraints(problem),
+        integrality=np.ones(problem.num_vars),
+        bounds=_build_bounds(problem, forced_cuts),
+    )
 
-    return objective, Bounds(lower, upper)
+    # Without a feasible partition, the worst edges are cut regardless of the threshold.
+    if not result.success:
+        logger.debug(
+            "MIP solver failed with status %s. "
+            "Falling back to the lowest-fidelity cuts up to max_cuts=%d.",
+            result.message,
+            problem.settings.max_cuts,
+        )
+        return [
+            SelectedCut.from_edge(problem.edges[k])
+            for k in sorted(problem.fallback_cut_edge_indices())
+        ]
+
+    return _collect_cuts_from_solution(result, problem)
 
 
-def _add_cut_indicator_constraints(builder: ConstraintBuilder, ctx: CutContext) -> None:
+def _cut_cost(edge: _CxEdge) -> float:
+    """Calculate the cost of cutting one CX gate.
+
+    Returns:
+        The cost, which grows with the fidelity of the gate.
+
+    """
+    return edge.fidelity / max(1.0 - edge.fidelity, _MIN_ERROR_RATE)
+
+
+def _build_objective(problem: _CutProblem, forced_cuts: set[int]) -> np.ndarray:
+    """Construct the objective function for the MIP problem.
+
+    Returns:
+        The objective coefficients: the cut cost of each non-forced edge.
+
+    """
+    objective = np.zeros(problem.num_vars)
+    for k, edge in enumerate(problem.edges):
+        if k not in forced_cuts:
+            objective[problem.z_cols[k]] = _cut_cost(edge)
+    return objective
+
+
+def _build_bounds(problem: _CutProblem, forced_cuts: set[int]) -> Bounds:
+    """Construct the variable bounds for the MIP problem.
+
+    Returns:
+        The bounds [0, 1] of every variable, with the forced cuts pinned to 1.
+
+    """
+    lower = np.zeros(problem.num_vars)
+    for k in forced_cuts:
+        lower[problem.z_cols[k]] = 1.0
+    return Bounds(lower, np.ones(problem.num_vars))
+
+
+def _add_cut_indicator_constraints(
+    builder: _ConstraintBuilder, problem: _CutProblem
+) -> None:
     """Enforce logical constraints between node assignments and cut variables."""
-    node_index_map = {nid: i for i, (nid, _) in enumerate(ctx.nodes)}
-    for k, (u, v, _, _) in enumerate(ctx.edges):
-        u_idx = node_index_map[u]
-        v_idx = node_index_map[v]
-        cut_var_idx = ctx.n_nodes + k
-        # Enforce z_k >= x_v - x_u and z_k >= x_u - x_v
+    for k, edge in enumerate(problem.edges):
+        control_col = problem.x_cols[edge.control]
+        target_col = problem.x_cols[edge.target]
+        z_col = problem.z_cols[k]
+        # Enforce z_k >= |x_control - x_target|.
         builder.add_constraint(
-            [(u_idx, -1.0), (v_idx, 1.0), (cut_var_idx, 1.0)], lower=0.0, upper=np.inf
+            [(control_col, -1.0), (target_col, 1.0), (z_col, 1.0)],
+            lower=0.0,
+            upper=np.inf,
         )
         builder.add_constraint(
-            [(u_idx, 1.0), (v_idx, -1.0), (cut_var_idx, 1.0)], lower=0.0, upper=np.inf
+            [(control_col, 1.0), (target_col, -1.0), (z_col, 1.0)],
+            lower=0.0,
+            upper=np.inf,
         )
 
 
-def _add_max_cuts_constraint(builder: ConstraintBuilder, ctx: CutContext) -> None:
+def _add_max_cuts_constraint(builder: _ConstraintBuilder, problem: _CutProblem) -> None:
     """Add a constraint to limit the total number of cuts to max_cuts."""
-    terms = [(ctx.n_nodes + k, 1.0) for k in range(ctx.n_edges)]
-    builder.add_constraint(terms, lower=0.0, upper=float(ctx.max_cuts))
+    terms = [(z_col, 1.0) for z_col in problem.z_cols]
+    builder.add_constraint(terms, lower=0.0, upper=float(problem.settings.max_cuts))
 
 
-def _add_balance_constraint(builder: ConstraintBuilder, ctx: CutContext) -> None:
+def _add_balance_constraint(builder: _ConstraintBuilder, problem: _CutProblem) -> None:
     """Add a constraint to balance the total node fidelity across two partitions."""
-    node_fidelities = [data["fidelity"] for _, data in ctx.nodes]
-    total = sum(node_fidelities)
-    # Node variables occupy the first n_nodes columns, so each column index
-    # equals its node position (the enumerate index).
-    terms = list(enumerate(node_fidelities))
+    total = sum(problem.qubit_fidelities.values())
+    terms = [
+        (problem.x_cols[qubit], fidelity)
+        for qubit, fidelity in problem.qubit_fidelities.items()
+    ]
     builder.add_constraint(
         terms,
-        lower=ctx.min_partition_ratio * total,
-        upper=(1.0 - ctx.min_partition_ratio) * total,
+        lower=problem.settings.min_partition_ratio * total,
+        upper=(1.0 - problem.settings.min_partition_ratio) * total,
     )
 
 
-def _build_constraints(ctx: CutContext) -> LinearConstraint:
-    """Construct the linear constraints for the MIP problem based on the context.
-
-    Args:
-        ctx: CutContext containing nodes, edges, and constraint parameters.
+def _build_constraints(problem: _CutProblem) -> LinearConstraint:
+    """Construct the linear constraints of the MIP problem.
 
     Returns:
-        A LinearConstraint object representing the constraints of the MIP problem.
+        The cut indicator, max-cuts and balance constraints as one LinearConstraint.
 
     """
-    builder = ConstraintBuilder()
-    _add_cut_indicator_constraints(builder, ctx)
-    _add_max_cuts_constraint(builder, ctx)
-    _add_balance_constraint(builder, ctx)
+    builder = _ConstraintBuilder()
+    _add_cut_indicator_constraints(builder, problem)
+    _add_max_cuts_constraint(builder, problem)
+    _add_balance_constraint(builder, problem)
 
     matrix = coo_matrix(
         (builder.vals, (builder.rows, builder.cols)),
-        shape=(builder.row_count, ctx.n_vars),
+        shape=(builder.row_count, problem.num_vars),
     )
     return LinearConstraint(matrix, builder.lower, builder.upper)
 
 
 def _collect_cuts_from_solution(
-    result: OptimizeResult, ctx: CutContext
+    result: OptimizeResult, problem: _CutProblem
 ) -> list[SelectedCut]:
     """Extract the selected cuts from the MIP solution.
 
-    Args:
-        result: The optimization result object returned by the MIP solver.
-        ctx: CutContext containing edge information.
-
     Returns:
-        A list of SelectedCut objects representing the selected cuts.
+        The cuts of the edges whose z variable is 1 in the solution.
 
     """
-    # z_k: cut indicator variables (the latter n_edges variables in the solution)
-    z = np.asarray(result.x[ctx.n_nodes :])
-    cut_edges = np.flatnonzero(z > _BINARY_THRESHOLD).tolist()
-
-    # Keep only the worst-fidelity edges if the number of cuts exceeds max_cuts
-    if len(cut_edges) > ctx.max_cuts:
-        logger.debug(
-            "Number of selected cuts (%d) exceeds max_cuts (%d). "
-            "Selecting the worst-fidelity edges.",
-            len(cut_edges),
-            ctx.max_cuts,
-        )
-        cut_edges = ctx.take_lowest_fidelity_edges(cut_edges)
-
-    return [SelectedCut.from_edge(k, ctx.edges[k]) for k in cut_edges]
-
-
-def _select_lowest_fidelity_cuts(ctx: CutContext) -> list[SelectedCut]:
-    """Select the lowest-fidelity edges to cut, up to max_cuts.
-
-    This simply selects the edges with the lowest fidelity values, ignoring all
-    MIP constraints, as a fallback selection strategy.
-
-    Args:
-        ctx: CutContext containing edge information.
-
-    Returns:
-        A list of SelectedCut objects representing the selected cuts.
-
-    """
-    return [
-        SelectedCut.from_edge(k, ctx.edges[k])
-        for k in ctx.take_lowest_fidelity_edges(list(range(ctx.n_edges)))
-    ]
+    z = np.asarray(result.x[problem.z_cols])
+    cut_indices = np.flatnonzero(z > _BINARY_THRESHOLD).tolist()
+    return [SelectedCut.from_edge(problem.edges[k]) for k in cut_indices]

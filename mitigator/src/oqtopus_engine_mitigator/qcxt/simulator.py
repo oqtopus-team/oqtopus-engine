@@ -7,10 +7,12 @@ import numpy as np
 import stim  # type: ignore[import-untyped]
 from qiskit.exceptions import QiskitError  # type: ignore[import-untyped]
 from qiskit.quantum_info import Clifford  # type: ignore[import-untyped]
+from qiskit_aer import AerSimulator  # type: ignore[import-untyped]
 
 if TYPE_CHECKING:
     from qiskit import QuantumCircuit  # type: ignore[import-untyped]
     from qiskit.circuit import Operation  # type: ignore[import-untyped]
+    from qiskit.quantum_info import SparsePauliOp  # type: ignore[import-untyped]
 
     from oqtopus_engine_mitigator.qcxt.device import DeviceData
 
@@ -24,158 +26,235 @@ _STIM_GATE_BY_TABLEAU: dict[str, str] = {
     and name == gate.name  # Skip aliases.
     and (gate.is_single_qubit_gate or gate.is_two_qubit_gate)
 }
-# Z-axis rotations (I, Z, S, S_DAG; e.g. from rz) are virtual gates and get no noise.
-_ONE_QUBIT_NOISY_OPS: frozenset[str] = frozenset(
-    name
-    for name, gate in stim.gate_data().items()
-    if gate.is_unitary
-    and name == gate.name  # Skip aliases.
-    and gate.is_single_qubit_gate
-    and name not in {"I", "Z", "S", "S_DAG"}
-)
-_TWO_QUBIT_NOISY_OPS: frozenset[str] = frozenset({"CX"})
-_MEASURE_OPS: frozenset[str] = frozenset({"M", "MR", "MX", "MY", "MZ"})
+# Z rotations are frame changes without a pulse, so they get no noise.
+_VIRTUAL_STIM_GATES: frozenset[str] = frozenset({"I", "Z", "S", "S_DAG"})
+# Stim gates that rotate the eigenbasis of each Pauli to the Z basis.
+_BASIS_CHANGE_OPS: dict[str, tuple[str, ...]] = {
+    "X": ("H",),
+    "Y": ("S_DAG", "H"),
+    "Z": (),
+}
 
-# Define type aliases for the cache of Stim gate names looked up from Qiskit operations.
-type GateKey = tuple[str, tuple[Any, ...]]  # (name, params)
-type StimNameCache = dict[GateKey, str | None]  # None if Stim cannot simulate the gate
+type _GateKey = tuple[str, tuple[Any, ...]]  # (name, params)
+type _StimGateCache = dict[_GateKey, stim.Circuit | None]  # None if not Clifford.
 
 
 class Simulator:
-    """Stim-based simulator for gate-cutting expectation value estimation.
+    """Simulator for gate-cutting expectation value estimation.
 
     Attributes:
-        device: Device noise information, or None for ideal simulation.
+        device: Device noise information.
 
     """
 
-    def __init__(self, device: DeviceData | None = None) -> None:
+    def __init__(self, device: DeviceData) -> None:
         self.device = device
-        # (name, params) -> Stim gate name, shared by all circuits of one request.
-        self._stim_names: StimNameCache = {}
+        # (name, params) -> Stim gates, shared by all circuits of one request.
+        self._stim_gate_cache: _StimGateCache = {}
 
-    def calculate_expval(
-        self,
-        circuits: list[QuantumCircuit],
-        shots: int,
-        coefficients: list[float] | None = None,
-        *,
-        is_noisy_simulated: bool = True,
-    ) -> float:
-        """Calculate the coefficient-weighted expectation value of a list of circuits.
+    def is_clifford(self, circuit: QuantumCircuit) -> bool:
+        """Check whether Stim computes every instruction of a circuit.
+
+        Barriers are skipped.
 
         Args:
-            circuits: Sub-circuits to evaluate.
-            shots: Number of measurement shots per sub-circuit.
-            coefficients: Expansion coefficients. Defaults to all ones (non-cut case).
-            is_noisy_simulated: If True (default) device noise is applied.
+            circuit: A circuit of bound basis gates without final measurements.
+
+        Returns:
+            True if every instruction is Clifford, False if a statevector is needed.
+
+        """
+        return all(
+            _cached_stim_gates(instruction.operation, self._stim_gate_cache) is not None
+            for instruction in circuit.data
+            if instruction.operation.name != "barrier"
+        )
+
+    def noisy_expval(
+        self,
+        circuits: list[QuantumCircuit],
+        operator: SparsePauliOp,
+        shots: int,
+        coefficients: list[float],
+    ) -> float:
+        """Estimate the expectation value of an operator by sampling with device noise.
+
+        Non-Clifford gates are dropped.
+
+        Args:
+            circuits: Circuits without final measurements.
+            operator: Observable on the circuit qubits.
+            shots: Number of shots per circuit and measurement basis.
+            coefficients: Expansion coefficients, one per circuit.
 
         Returns:
             The coefficient-weighted expectation value.
 
         """
-        # Default to all ones if no coefficients are provided (non-cut case).
-        if coefficients is None:
-            coefficients = [1.0] * len(circuits)
-
-        # Calculate the expectation value for each sub-circuit and sum them up.
+        # Terms of one group are measured together in one basis setting.
+        groups = operator.group_commuting(qubit_wise=True)
         total = 0.0
         for coefficient, circuit in zip(coefficients, circuits, strict=True):
-            expval = self._calculate_circuit_expval(
-                circuit,
-                shots,
-                is_noisy_simulated=is_noisy_simulated,
+            stim_circuit = _to_stim(circuit, self._stim_gate_cache, self.device)
+            expval = sum(
+                _sample_group_expval(stim_circuit, group, shots, self.device)
+                for group in groups
+            )
+            total += coefficient * expval
+
+        return float(total)
+
+    def noiseless_stim_expval(
+        self,
+        circuits: list[QuantumCircuit],
+        operator: SparsePauliOp,
+        coefficients: list[float],
+    ) -> float:
+        """Calculate the noiseless expectation value of an operator without sampling.
+
+        Non-Clifford gates are dropped.
+
+        Args:
+            circuits: Circuits without final measurements.
+            operator: Observable on the circuit qubits.
+            coefficients: Expansion coefficients, one per circuit.
+
+        Returns:
+            The coefficient-weighted expectation value.
+
+        """
+        paulis = _to_stim_paulis(operator)
+        total = 0.0
+        for coefficient, circuit in zip(coefficients, circuits, strict=True):
+            tableau_simulator = stim.TableauSimulator()
+            tableau_simulator.do(_to_stim(circuit, self._stim_gate_cache))
+            expval = sum(
+                weight * tableau_simulator.peek_observable_expectation(pauli)
+                for weight, pauli in paulis
             )
             total += coefficient * expval
 
         return float(total)
 
     @staticmethod
+    def noiseless_statevector_expval(
+        circuits: list[QuantumCircuit],
+        operator: SparsePauliOp,
+        coefficients: list[float],
+    ) -> float:
+        """Calculate the noiseless expectation value of an operator with a statevector.
+
+        Non-Clifford gates are simulated.
+
+        Args:
+            circuits: Circuits without final measurements.
+            operator: Observable on the circuit qubits.
+            coefficients: Expansion coefficients, one per circuit.
+
+        Returns:
+            The coefficient-weighted expectation value.
+
+        """
+        backend = AerSimulator(method="statevector")
+        total = 0.0
+        for coefficient, circuit in zip(coefficients, circuits, strict=True):
+            # Aer drops the qubits without gates, so a wide register stays cheap.
+            statevector_circuit = circuit.copy()
+            statevector_circuit.save_expectation_value(
+                operator, range(circuit.num_qubits)
+            )
+            result = backend.run(statevector_circuit, shots=1).result()
+            total += coefficient * result.data()["expectation_value"]
+
+        return float(total)
+
+    @staticmethod
     def judge(
         *,
-        expval_ideal: float,
-        expval_std: float,
-        expval_cut: float,
+        noiseless: float,
+        noisy_uncut: float,
+        noisy_cut: float,
     ) -> bool:
         """Judge whether applying the gate cut reduces the error.
 
         Args:
-            expval_ideal: Ideal (noiseless) expectation value.
-            expval_std: Standard (noisy, non-cut) expectation value.
-            expval_cut: Gate-cut (noisy) expectation value.
+            noiseless: Noiseless expectation value of the uncut circuit. For a
+                non-Clifford circuit, its non-Clifford gates are dropped.
+            noisy_uncut: Noisy expectation value of the uncut circuit.
+            noisy_cut: Noisy expectation value of the cut circuit.
 
         Returns:
             True if the cut should be applied, False otherwise.
 
         """
-        return abs(expval_ideal - expval_cut) < abs(expval_ideal - expval_std)
-
-    def _calculate_circuit_expval(
-        self,
-        circuit: QuantumCircuit,
-        shots: int,
-        *,
-        is_noisy_simulated: bool,
-    ) -> float:
-        """Calculate the expectation value of a single circuit.
-
-        Args:
-            circuit: The Qiskit QuantumCircuit to evaluate.
-            shots: Number of measurement shots.
-            is_noisy_simulated: If True, device noise is applied.
-
-        Returns:
-            The estimated expectation value of the single circuit.
-
-        """
-        stim_circuit = _to_stim(circuit, self._stim_names)
-        device = self.device if is_noisy_simulated else None
-        sampling_circuit = (
-            _add_noise(stim_circuit, device)
-            if device is not None
-            else stim_circuit.copy()
-        )
-        # Add a measurement layer if the circuit has no measurements.
-        if sampling_circuit.num_measurements == 0:
-            qubits = _active_qubits(sampling_circuit)
-            if qubits:
-                if device is not None:
-                    _append_readout_noise(sampling_circuit, qubits, device)
-                sampling_circuit.append("M", qubits)
-
-        return _sample_expectation(sampling_circuit, shots)
+        return abs(noiseless - noisy_cut) < abs(noiseless - noisy_uncut)
 
 
-def _qubit_targets(instruction: stim.CircuitInstruction) -> list[int]:
-    """Extract qubit targets from a Stim circuit instruction.
-
-    Args:
-        instruction: The Stim circuit instruction.
+def _to_stim_gates(operation: Operation) -> stim.Circuit | None:
+    """Find the Stim gates equal to a Qiskit operation up to global phase.
 
     Returns:
-        A list of qubit targets for the instruction.
+        The Stim gates on qubits 0 to n-1, or None if the operation is not Clifford.
 
     """
-    return [
-        target.value for target in instruction.targets_copy() if target.is_qubit_target
-    ]
+    # Check Clifford here: Stim alone maps e.g. rz(0.3) to I without an error.
+    try:
+        clifford = Clifford(operation)
+    except QiskitError:
+        return None
+    tableau = stim.Tableau.from_unitary_matrix(clifford.to_matrix(), endian="little")
+    name = _STIM_GATE_BY_TABLEAU.get(str(tableau))
+    if name is None:
+        return tableau.to_circuit(method="elimination")
+    gates = stim.Circuit()
+    gates.append(name, list(range(len(tableau))))
+    return gates
 
 
-def _active_qubits(circuit: stim.Circuit) -> list[int]:
-    """Get a sorted list of active qubits in a Stim circuit.
-
-    Args:
-        circuit: The Stim circuit to analyze.
+def _cached_stim_gates(
+    operation: Operation,
+    cache: _StimGateCache,
+) -> stim.Circuit | None:
+    """Look up the Stim gates of a standard gate, converting it on the first use.
 
     Returns:
-        A sorted list of active qubit indices in the circuit.
+        The Stim gates on qubits 0 to n-1, or None if the operation is not Clifford.
 
     """
-    qubits: set[int] = set()
-    for instruction in circuit:
-        if isinstance(instruction, stim.CircuitInstruction):
-            qubits.update(_qubit_targets(instruction))
-    return sorted(qubits)
+    key: _GateKey = (operation.name, tuple(operation.params))
+    if key not in cache:
+        cache[key] = _to_stim_gates(operation)
+    return cache[key]
+
+
+def _append_depolarize1(circuit: stim.Circuit, qubit: int, device: DeviceData) -> None:
+    """Append the noise of one physical 1-qubit pulse (sx or x)."""
+    error = 1.0 - device.one_qubit_fidelities[qubit]
+    if error > 0.0:
+        circuit.append("DEPOLARIZE1", [qubit], error)
+
+
+def _append_gate_noise(
+    circuit: stim.Circuit,
+    name: str,
+    gates: stim.Circuit,
+    qubits: list[int],
+    device: DeviceData,
+) -> None:
+    """Append the noise of the Qiskit gate that the Stim circuit ends with.
+
+    A cx gets the noise of its pair. A one-qubit gate gets the noise of one pulse
+    unless it is a Z rotation. Other gates get no noise.
+
+    """
+    if name == "cx":
+        control, target = qubits
+        error = 1.0 - device.two_qubit_fidelities[control, target]
+        if error > 0.0:
+            circuit.append("DEPOLARIZE2", [control, target], error)
+    # Every one-qubit Clifford is a single Stim gate.
+    elif len(qubits) == 1 and gates[0].name not in _VIRTUAL_STIM_GATES:
+        _append_depolarize1(circuit, qubits[0], device)
 
 
 def _append_readout_noise(
@@ -187,136 +266,94 @@ def _append_readout_noise(
     for qubit in qubits:
         error = device.readout_errors[qubit]
         if error > 0.0:
-            # Apply readout noise as an X error before measurement
             circuit.append("X_ERROR", [qubit], error)
-
-
-def _append_operation_with_noise(
-    circuit: stim.Circuit,
-    name: str,
-    targets: list[int],
-    device: DeviceData,
-) -> None:
-    """Append the operation to the circuit with noise based on device's error rates."""
-    # Append the measurement operation with readout noise
-    if name in _MEASURE_OPS:
-        _append_readout_noise(circuit, targets, device)
-        circuit.append(name, targets)
-        return
-
-    # Append noise for 1-qubit and 2-qubit operations based on device error rates
-    circuit.append(name, targets)
-    if name in _ONE_QUBIT_NOISY_OPS and len(targets) == 1:
-        qubit = targets[0]
-        error = device.one_qubit_errors[qubit]
-        if error > 0.0:
-            circuit.append("DEPOLARIZE1", [qubit], error)
-    elif name in _TWO_QUBIT_NOISY_OPS:
-        # A 2-qubit Stim instruction lists its targets as (control, target) pairs.
-        for control, target in zip(targets[::2], targets[1::2], strict=True):
-            error = device.two_qubit_errors[control, target]
-            if error > 0.0:
-                circuit.append("DEPOLARIZE2", [control, target], error)
-
-
-def _stim_gate_name(operation: Operation) -> str | None:
-    """Find the single Stim gate equal to a Qiskit operation up to global phase.
-
-    Args:
-        operation: The Qiskit operation to look up.
-
-    Returns:
-        The Stim gate name, or None if Stim cannot simulate the operation.
-
-    """
-    # Check Clifford here: Stim alone maps e.g. rz(0.3) to I without an error.
-    try:
-        clifford = Clifford(operation)
-    except QiskitError:
-        return None
-    tableau = stim.Tableau.from_unitary_matrix(clifford.to_matrix(), endian="little")
-    return _STIM_GATE_BY_TABLEAU.get(str(tableau))
 
 
 def _to_stim(
     circuit: QuantumCircuit,
-    stim_names: StimNameCache,
+    cache: _StimGateCache,
+    device: DeviceData | None = None,
 ) -> stim.Circuit:
-    """Convert a Qiskit QuantumCircuit to a Stim Circuit.
-
-    Instructions that Stim cannot simulate are ignored.
-
-    Args:
-        circuit: The Qiskit QuantumCircuit to convert.
-        stim_names: Cache of Stim gate names keyed by (name, params); updated in place.
+    """Convert a circuit without final measurements to a Stim circuit.
 
     Returns:
-        A Stim Circuit equivalent to the simulable part of the input QuantumCircuit.
+        A Stim circuit equivalent to the Clifford part of the circuit.
 
     """
     stim_circuit = stim.Circuit()
     for instruction in circuit.data:
-        name = instruction.operation.name.lower()
+        operation = instruction.operation
+        if operation.name == "barrier":
+            continue
+        gates = _cached_stim_gates(operation, cache)
+        if gates is None:
+            continue  # Only the statevector has the gate; dropped.
         qubits = [circuit.find_bit(qubit).index for qubit in instruction.qubits]
-        if name == "measure":
-            stim_circuit.append("M", qubits)
-        elif name == "reset":
-            stim_circuit.append("R", qubits)
-        elif name == "barrier":
-            stim_circuit.append("TICK")
-        else:
-            key: GateKey = (name, tuple(instruction.operation.params))
-            if key not in stim_names:
-                stim_names[key] = _stim_gate_name(instruction.operation)
-            stim_name = stim_names[key]
-            if stim_name is None:
-                continue  # Not simulable by Stim; ignored.
-            stim_circuit.append(stim_name, qubits)
-            if stim.gate_data(stim_name).is_two_qubit_gate:
-                stim_circuit.append("TICK")  # Separate noise layer after 2Q gate.
+        for gate in gates:
+            targets = [qubits[target.value] for target in gate.targets_copy()]
+            stim_circuit.append(gate.name, targets)
+        if device is not None:
+            _append_gate_noise(stim_circuit, operation.name, gates, qubits, device)
 
     return stim_circuit
 
 
-def _add_noise(circuit: stim.Circuit, device: DeviceData) -> stim.Circuit:
-    """Add noise to a Stim circuit based on the device's error rates.
-
-    Args:
-        circuit: The Stim circuit to which noise will be added.
-        device: The DeviceData containing error rates.
+def _to_stim_paulis(operator: SparsePauliOp) -> list[tuple[float, stim.PauliString]]:
+    """Convert the terms of an operator to Stim Pauli strings.
 
     Returns:
-        A new Stim circuit with noise added according to the device's error rates.
+        The coefficient and the Stim Pauli string of each term.
 
     """
-    noisy = stim.Circuit()
-    for instruction in circuit:
-        if not isinstance(instruction, stim.CircuitInstruction):
-            continue
-
-        _append_operation_with_noise(
-            noisy,
-            instruction.name,
-            _qubit_targets(instruction),
-            device,
-        )
-
-    return noisy
+    paulis: list[tuple[float, stim.PauliString]] = []
+    for label, indices, coefficient in operator.to_sparse_list():
+        pauli = stim.PauliString(operator.num_qubits)
+        # Set by index: a Qiskit label puts qubit 0 last, Stim puts it first.
+        for name, index in zip(label, indices, strict=True):
+            pauli[index] = name
+        paulis.append((coefficient.real, pauli))
+    return paulis
 
 
-def _sample_expectation(circuit: stim.Circuit, shots: int) -> float:
-    """Estimate the expectation value of a Stim circuit by sampling.
+def _sample_group_expval(
+    circuit: stim.Circuit,
+    group: SparsePauliOp,
+    shots: int,
+    device: DeviceData,
+) -> float:
+    """Estimate the expectation value of qubit-wise commuting terms by sampling.
 
-    Args:
-        circuit: The Stim circuit to sample.
-        shots: Number of measurement shots.
+    The basis change and the readout get the noise of the device.
 
     Returns:
-        Estimated expectation value based on the parity of measured bits.
+        The sum of the estimated expectation values of the terms with coefficients.
 
     """
-    sampler = circuit.compile_sampler()
-    samples = sampler.sample(shots=shots)
-    parities = np.sum(samples, axis=1) % 2
-    eigenvalues = 1 - 2 * parities
-    return float(np.mean(eigenvalues))
+    terms = group.to_sparse_list()
+    bases = {
+        index: name
+        for label, indices, _ in terms
+        for name, index in zip(label, indices, strict=True)
+    }
+    qubits = sorted(bases)
+
+    sampling_circuit = circuit.copy()
+    for qubit in qubits:
+        basis_change = _BASIS_CHANGE_OPS[bases[qubit]]
+        for name in basis_change:
+            sampling_circuit.append(name, [qubit])
+        # The device changes the basis with one sx pulse.
+        if basis_change:
+            _append_depolarize1(sampling_circuit, qubit, device)
+    _append_readout_noise(sampling_circuit, qubits, device)
+    if qubits:
+        sampling_circuit.append("M", qubits)
+
+    samples = sampling_circuit.compile_sampler().sample(shots=shots)
+    column_by_qubit = {qubit: column for column, qubit in enumerate(qubits)}
+    total = 0.0
+    for _, indices, coefficient in terms:
+        columns = [column_by_qubit[index] for index in indices]
+        parities = np.sum(samples[:, columns], axis=1) % 2
+        total += coefficient.real * float(np.mean(1 - 2 * parities))
+    return total

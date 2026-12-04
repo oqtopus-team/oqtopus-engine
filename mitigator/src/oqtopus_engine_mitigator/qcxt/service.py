@@ -1,19 +1,24 @@
+from __future__ import annotations
+
+import ast
 import json
 import logging
+import math
+import re
+from dataclasses import dataclass
 from itertools import product
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import grpc  # type: ignore[import-untyped]
 import numpy as np
 from qiskit import QuantumCircuit, qasm3  # type: ignore[import-untyped]
 from qiskit.circuit.equivalence_library import (  # type: ignore[import-untyped]
     SessionEquivalenceLibrary,
 )
 from qiskit.circuit.library import XGate, ZGate  # type: ignore[import-untyped]
+from qiskit.quantum_info import SparsePauliOp  # type: ignore[import-untyped]
 from qiskit.transpiler import PassManager  # type: ignore[import-untyped]
 from qiskit.transpiler.passes import (  # type: ignore[import-untyped]
     BasisTranslator,
-    UnrollCustomDefinitions,
 )
 
 from oqtopus_engine_core.interfaces.mitigator_interface.v1 import mitigator_pb2_grpc
@@ -25,11 +30,19 @@ from oqtopus_engine_core.interfaces.mitigator_interface.v1.mitigator_pb2 import 
 )
 from oqtopus_engine_mitigator.qcxt.device import DeviceData
 from oqtopus_engine_mitigator.qcxt.simulator import Simulator
-from oqtopus_engine_mitigator.qcxt.solver import CutSelector, SelectedCut
+from oqtopus_engine_mitigator.qcxt.solver import (
+    CutSelector,
+    CutSettings,
+    SelectedCut,
+)
+
+if TYPE_CHECKING:
+    import grpc  # type: ignore[import-untyped]
+    from qiskit.circuit import Operation  # type: ignore[import-untyped]
 
 logger = logging.getLogger(__name__)
 
-_GATE_MAP: dict[str, XGate | ZGate] = {
+_PAULI_GATES: dict[str, XGate | ZGate] = {
     "X": XGate(),
     "Z": ZGate(),
 }
@@ -45,97 +58,374 @@ _CX_DECOMPOSITION: tuple[tuple[float, str, str], ...] = (
 # Each side of a bipartition cannot require more than half of the total fidelity.
 _MAX_PARTITION_RATIO = 0.5
 
+# Relative tolerance for comparing noiseless expectation values with and without cuts.
+_NOISELESS_TOLERANCE = 1e-9
+
+_PAULI_TERM = re.compile(r"([IXYZ])(\d+)")
+_PAULI_STRING = re.compile(r"(?:[IXYZ]\d+)+")
+
+# Sub-programs, their coefficients and the selected cuts that _preprocess returns.
+type _PreprocessResult = tuple[list[str], list[float], list[dict[str, Any]]]
+
+
+@dataclass(frozen=True)
+class _CutInput:
+    """Circuit and observable that one request evaluates."""
+
+    circuit: QuantumCircuit  # Cut instruction indices refer to this circuit.
+    bare_circuit: QuantumCircuit  # Without final measurements, for the simulators.
+    operator: SparsePauliOp
+    qubits: set[int]
+    cx_pairs: set[tuple[int, int]]
+
+
+class Qcxt(mitigator_pb2_grpc.QcxtService):
+    """qCxT service implementation for gRPC."""
+
+    def __init__(
+        self,
+        *,
+        max_cuts: int,
+        fidelity_threshold: float,
+        min_partition_ratio: float,
+        max_non_clifford_qubits: int,
+    ) -> None:
+        if max_cuts < 0:
+            logger.debug("max_cuts=%d is negative; using 0 (no cuts).", max_cuts)
+            max_cuts = 0
+        if not 0.0 <= fidelity_threshold <= 1.0:
+            logger.debug("fidelity_threshold=%s is outside [0, 1].", fidelity_threshold)
+        if not 0.0 <= min_partition_ratio <= _MAX_PARTITION_RATIO:
+            logger.debug(
+                "min_partition_ratio=%s is outside [0, 0.5]; the MIP is "
+                "infeasible and falls back to the lowest-fidelity cuts.",
+                min_partition_ratio,
+            )
+        self.cut_settings = CutSettings(
+            max_cuts=max_cuts,
+            fidelity_threshold=fidelity_threshold,
+            min_partition_ratio=min_partition_ratio,
+        )
+        self.max_non_clifford_qubits = max_non_clifford_qubits
+        logger.info(
+            "qCxT settings",
+            extra={
+                "max_cuts": max_cuts,
+                "fidelity_threshold": fidelity_threshold,
+                "min_partition_ratio": min_partition_ratio,
+                "max_non_clifford_qubits": max_non_clifford_qubits,
+            },
+        )
+
+    def ReqQcxtPreProcess(  # type: ignore[override]  # ruff: ignore[invalid-function-name]
+        self,
+        request: ReqQcxtPreProcessRequest,
+        context: grpc.ServicerContext,  # ruff: ignore[unused-method-argument]
+    ) -> ReqQcxtPreProcessResponse:
+        """Select the CX gates to cut and build the sub-programs of the cut circuit.
+
+        Returns:
+            The sub-programs, coefficients and cuts, or the program as is if not cut.
+
+        """
+        try:
+            logger.info("Start qCxT preprocess")
+            logger.debug(
+                "qCxT preprocess request",
+                extra={
+                    "shots": request.shots,
+                    "basis_gates": request.basis_gates,
+                    "operators": request.operators,
+                    "mapping_list": request.mapping_list,
+                    "program": request.program,
+                },
+            )
+            sub_programs, coefficients, virtual_couplings = self._preprocess(
+                request.program,
+                json.loads(request.device_info),
+                request.shots,
+                request.basis_gates,
+                request.operators,
+                request.mapping_list,
+            )
+            logger.debug(
+                "qCxT preprocess result",
+                extra={
+                    "coefficients": coefficients,
+                    "virtual_couplings": virtual_couplings,
+                    "sub_programs": sub_programs,
+                },
+            )
+            return ReqQcxtPreProcessResponse(
+                sub_programs=sub_programs,
+                coefficients=coefficients,
+                virtual_couplings=[json.dumps(cut) for cut in virtual_couplings],
+            )
+        except Exception:
+            logger.exception("qCxT job preprocess failed")
+        finally:
+            logger.info("Finish qCxT preprocess")
+
+    def ReqQcxtPostProcess(  # type: ignore[override]  # ruff: ignore[invalid-function-name]
+        self,
+        request: ReqQcxtPostProcessRequest,
+        context: grpc.ServicerContext,  # ruff: ignore[unused-method-argument]
+    ) -> ReqQcxtPostProcessResponse:
+        """Combine the results of the sub-programs into one expectation value.
+
+        Returns:
+            The expectation value and an upper bound of its standard deviation.
+
+        """
+        try:
+            logger.info("Start qCxT postprocess")
+            logger.debug(
+                "qCxT postprocess request",
+                extra={
+                    "sub_expvals": request.sub_expvals,
+                    "sub_stds": request.sub_stds,
+                    "coefficients": request.coefficients,
+                },
+            )
+            expval, std = self._postprocess(
+                request.sub_expvals, request.sub_stds, request.coefficients
+            )
+            logger.debug(
+                "qCxT postprocess result", extra={"expval": expval, "std": std}
+            )
+            return ReqQcxtPostProcessResponse(exp_val=expval, stds=std)
+        except Exception:
+            logger.exception("qCxT job postprocess failed")
+        finally:
+            logger.info("Finish qCxT postprocess")
+
+    def _preprocess(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+        self,
+        program: str,
+        device_info: dict[str, Any],
+        shots: int,
+        basis_gates: list[str],
+        operators: str,
+        mapping_list: list[int],
+    ) -> _PreprocessResult:
+        uncut: _PreprocessResult = ([program], [1.0], [])
+        cut_input = _load_cut_input(program, operators, mapping_list)
+        if not _has_only_basis_gates(cut_input.bare_circuit, basis_gates):
+            logger.debug(
+                "Cut skipped: the circuit has an instruction that is not a basis gate."
+            )
+            return uncut
+
+        device = DeviceData.from_dict(device_info)
+        if not device.covers(cut_input.qubits, cut_input.cx_pairs):
+            logger.debug("Cut skipped: invalid device_info.")
+            return uncut
+
+        simulator = Simulator(device)
+        # Stim simulates Clifford circuits; a statevector simulates small other ones.
+        is_clifford = simulator.is_clifford(cut_input.bare_circuit)
+        if not is_clifford and len(cut_input.qubits) > self.max_non_clifford_qubits:
+            logger.debug(
+                "Cut skipped: non-Clifford circuit uses %d qubits "
+                "(max_non_clifford_qubits=%d).",
+                len(cut_input.qubits),
+                self.max_non_clifford_qubits,
+            )
+            return uncut
+
+        cuts = self._select_cuts(device, cut_input)
+        if not cuts:
+            return uncut
+
+        sub_circuits, coefficients = _cut(cut_input.circuit, cuts, basis_gates)
+        if not _should_apply_cut(
+            simulator,
+            cut_input,
+            sub_circuits,
+            coefficients,
+            shots,
+            is_clifford=is_clifford,
+        ):
+            return uncut
+
+        sub_programs = [qasm3.dumps(sub_circuit) for sub_circuit in sub_circuits]
+        virtual_couplings = [
+            {
+                "control": cut.control,
+                "target": cut.target,
+                "fidelity": cut.fidelity,
+                "cx_index": cut.cx_index,
+            }
+            for cut in cuts
+        ]
+        return sub_programs, coefficients, virtual_couplings
+
+    def _select_cuts(
+        self, device: DeviceData, cut_input: _CutInput
+    ) -> list[SelectedCut]:
+        selector = CutSelector(device, self.cut_settings)
+        graph = selector.circuit_to_graph(cut_input.circuit, cut_input.qubits)
+        cuts = selector.solve(graph)
+        if not cuts:
+            logger.debug("Cut skipped: no cuts selected.")
+            return cuts
+
+        logger.debug("Cut candidates: %s", cuts)
+        return cuts
+
+    def _postprocess(  # ruff: ignore[no-self-use]
+        self,
+        sub_expvals: list[float],
+        sub_stds: list[float],
+        coefficients: list[float],
+    ) -> tuple[np.float64, np.float64]:
+        coefficient_array = np.asarray(coefficients, dtype=np.float64)
+        expvals = np.asarray(sub_expvals, dtype=np.float64)
+        stds = np.asarray(sub_stds, dtype=np.float64)
+        expval = np.dot(coefficient_array, expvals)
+        std = np.dot(np.abs(coefficient_array), stds)
+        return expval, std
+
+
+def _build_operator(
+    operators: str,
+    mapping_list: list[int],
+    num_qubits: int,
+) -> SparsePauliOp:
+    """Build the observable and map its qubits to circuit qubits with mapping_list.
+
+    Returns:
+        The observable on the circuit qubits.
+
+    Raises:
+        ValueError: If a Pauli term is malformed.
+
+    """
+    terms: list[tuple[str, list[int], complex]] = []
+    for pauli, coefficient in ast.literal_eval(operators):
+        compact_pauli = pauli.replace(" ", "")
+        # Only the identity "I" may omit its index.
+        if compact_pauli == "I":
+            compact_pauli = "I0"
+        elif _PAULI_STRING.fullmatch(compact_pauli) is None:
+            message = f"The specified operator is invalid: {pauli!r}"
+            raise ValueError(message)
+        labels_and_indices = _PAULI_TERM.findall(compact_pauli)
+        label = "".join(label for label, _ in labels_and_indices)
+        indices = [int(index) for _, index in labels_and_indices]
+        terms.append((label, indices, complex(coefficient, 0.0)))
+    operator = SparsePauliOp.from_sparse_list(terms, num_qubits=num_qubits)
+
+    # Pad the layout in the same way as the estimator to get the same observable.
+    if len(mapping_list) == 0:
+        mapping_list = list(range(num_qubits))
+    elif len(mapping_list) != num_qubits:
+        full_indices = list(range(max(mapping_list) + 1))
+        missing_list = list(set(full_indices) - set(mapping_list))
+        mapping_list = list(mapping_list) + missing_list
+    return operator.apply_layout(mapping_list, num_qubits=num_qubits)
+
+
+def _collect_used_qubits_and_cx_pairs(
+    circuit: QuantumCircuit,
+    operator_qubits: set[int],
+) -> tuple[set[int], set[tuple[int, int]]]:
+    """Collect the qubits and CX pairs whose device values the request reads.
+
+    Returns:
+        The qubits and the (control, target) pairs of the CX gates.
+
+    """
+    # Barriers are skipped because no device value is read for them.
+    qubits = {
+        circuit.find_bit(qubit).index
+        for instruction in circuit.data
+        if instruction.operation.name != "barrier"
+        for qubit in instruction.qubits
+    } | operator_qubits
+    cx_pairs = {
+        (
+            circuit.find_bit(instruction.qubits[0]).index,
+            circuit.find_bit(instruction.qubits[1]).index,
+        )
+        for instruction in circuit.data
+        if instruction.operation.name == "cx"
+    }
+    return qubits, cx_pairs
+
+
+def _has_only_basis_gates(circuit: QuantumCircuit, basis_gates: list[str]) -> bool:
+    """Check that a circuit holds only bound basis gates and barriers.
+
+    Returns:
+        True if every instruction is a bound basis gate or a barrier.
+
+    """
+    # A mid-circuit measure or reset has no single noiseless value, even if listed.
+    allowed = set(basis_gates) - {"measure", "reset"}
+    for instruction in circuit.data:
+        operation = instruction.operation
+        # qasm3.loads reads `id` as u(0, 0, 0).
+        is_id = operation.name == "u" and all(param == 0 for param in operation.params)
+        name = "id" if is_id else operation.name
+        if name == "barrier":
+            continue
+        if name not in allowed or operation.is_parameterized():
+            return False
+    return True
+
+
+def _load_cut_input(program: str, operators: str, mapping_list: list[int]) -> _CutInput:
+    """Load the circuit and the observable of a request.
+
+    Returns:
+        The circuit, the observable, and the qubits and CX pairs that they use.
+
+    """
+    circuit: QuantumCircuit = qasm3.loads(program)
+    logger.debug(
+        "QASM program successfully loaded",
+        extra={
+            "qubits": circuit.num_qubits,
+            "clbits": circuit.num_clbits,
+            "cx_gates": circuit.count_ops().get("cx", 0),
+        },
+    )
+    bare_circuit = circuit.remove_final_measurements(inplace=False)
+    operator = _build_operator(operators, mapping_list, circuit.num_qubits)
+
+    # The operator qubits are measured even if the circuit does not use them.
+    operator_qubits = {
+        index for _, indices, _ in operator.to_sparse_list() for index in indices
+    }
+    qubits, cx_pairs = _collect_used_qubits_and_cx_pairs(bare_circuit, operator_qubits)
+    return _CutInput(circuit, bare_circuit, operator, qubits, cx_pairs)
+
 
 def _translate_single_pauli_to_basis(
     pauli: str,
     basis_gates: list[str],
-) -> list[Any]:
+) -> list[Operation]:
     """Translate a single-qubit Pauli gate to operations in the target basis.
 
     Returns:
         A list of operations in the target basis equivalent to the given Pauli gate.
 
     """
-    if pauli == "I":
-        return []
-
-    pm = PassManager([
-        UnrollCustomDefinitions(SessionEquivalenceLibrary),
-        BasisTranslator(SessionEquivalenceLibrary, basis_gates),
-    ])
+    pm = PassManager([BasisTranslator(SessionEquivalenceLibrary, basis_gates)])
 
     one_qubit_circuit = QuantumCircuit(1)
-    one_qubit_circuit.append(_GATE_MAP[pauli], [0])
+    one_qubit_circuit.append(_PAULI_GATES[pauli], [0])
     translated = pm.run(one_qubit_circuit)
 
     return [instruction.operation for instruction in translated.data]
 
 
-def _build_cx_ordinal_by_instruction_index(qc: QuantumCircuit) -> dict[int, int]:
-    """Map instruction indices to 0-based CX ordinals.
-
-    Returns:
-        A map from instruction index to its 0-based ordinal among CX gates.
-
-    """
-    cx_ordinal_by_instruction_index: dict[int, int] = {}
-    cx_ordinal = 0
-    for idx, instruction in enumerate(qc.data):
-        if instruction.operation.name == "cx":
-            cx_ordinal_by_instruction_index[idx] = cx_ordinal
-            cx_ordinal += 1
-    return cx_ordinal_by_instruction_index
-
-
-def _resolve_cut_cx_indices(
-    cut_pairs: list[SelectedCut],
-    cx_ordinal_by_instruction_index: dict[int, int],
-) -> list[int]:
-    """Resolve selected cut instruction indices to 0-based CX ordinals.
-
-    Returns:
-        0-based CX ordinals for each selected cut, in cut_pairs order.
-
-    Raises:
-        ValueError: If any selected cut points to a non-CX instruction.
-
-    """
-    cut_cx_indices: list[int] = []
-    for cut in cut_pairs:
-        if cut.instruction_index not in cx_ordinal_by_instruction_index:
-            msg = (
-                "Selected cut points to a non-CX instruction: "
-                f"instruction_index={cut.instruction_index}"
-            )
-            raise ValueError(msg)
-        cut_cx_indices.append(cx_ordinal_by_instruction_index[cut.instruction_index])
-    return cut_cx_indices
-
-
-def _build_coefficient_and_term_map(
-    cut_pairs: list[SelectedCut],
-    combination: tuple[tuple[float, str, str], ...],
-) -> tuple[float, dict[int, tuple[str, str]]]:
-    """Build decomposition coefficient and per-cut Pauli replacement map.
-
-    Returns:
-        A tuple of the decomposition coefficient and replacement map keyed by
-        instruction index.
-
-    """
-    coefficient = 1.0
-    term_by_index: dict[int, tuple[str, str]] = {}
-    for cut, (coeff, ctrl_op, tgt_op) in zip(cut_pairs, combination, strict=True):
-        coefficient *= coeff
-        term_by_index[cut.instruction_index] = (ctrl_op, tgt_op)
-    return coefficient, term_by_index
-
-
 def _build_decomposed_circuit(
-    qc: QuantumCircuit,
+    circuit: QuantumCircuit,
     cut_index_set: set[int],
     term_by_index: dict[int, tuple[str, str]],
-    translated_pauli_ops: dict[str, list[Any]],
+    translated_pauli_ops: dict[str, list[Operation]],
 ) -> QuantumCircuit:
     """Build a circuit where selected CX gates are replaced by Pauli terms.
 
@@ -143,48 +433,34 @@ def _build_decomposed_circuit(
         A decomposed circuit preserving the original register structure.
 
     """
-    result = qc.copy_empty_like()
-    decomposed_qc = QuantumCircuit(qc.num_qubits, qc.num_clbits)
+    result = circuit.copy_empty_like()
 
-    for idx, instruction in enumerate(qc.data):
-        qubit_indices = [qc.find_bit(q).index for q in instruction.qubits]
-        if idx in cut_index_set:
-            ctrl_op, tgt_op = term_by_index[idx]
-            for op in translated_pauli_ops[ctrl_op]:
-                decomposed_qc.append(op, [qubit_indices[0]])
-            for op in translated_pauli_ops[tgt_op]:
-                decomposed_qc.append(op, [qubit_indices[1]])
+    for instruction_index, instruction in enumerate(circuit.data):
+        if instruction_index in cut_index_set:
+            control, target = instruction.qubits
+            control_pauli, target_pauli = term_by_index[instruction_index]
+            for op in translated_pauli_ops[control_pauli]:
+                result.append(op, [control])
+            for op in translated_pauli_ops[target_pauli]:
+                result.append(op, [target])
         else:
-            clbit_indices = [qc.find_bit(c).index for c in instruction.clbits]
-            decomposed_qc.append(instruction.operation, qubit_indices, clbit_indices)
+            result.append(instruction)
 
-    result.compose(decomposed_qc, inplace=True)
     return result
 
 
 def _cut(
-    qc: QuantumCircuit,
-    cut_pairs: list[SelectedCut],
+    circuit: QuantumCircuit,
+    cuts: list[SelectedCut],
     basis_gates: list[str],
-) -> tuple[list[QuantumCircuit], list[float], list[int]]:
-    """Generate sub-circuits and coefficients based on the selected cuts.
-
-    Args:
-        qc: The original QuantumCircuit.
-        cut_pairs: List of SelectedCut objects representing the cuts.
-        basis_gates: List of basis gates for the circuit.
+) -> tuple[list[QuantumCircuit], list[float]]:
+    """Replace each cut CX gate with every term of its decomposition.
 
     Returns:
-        A tuple containing a list of sub-circuits, corresponding coefficients,
-        and CX ordinals (0-based) for each selected cut in cut_pairs order.
+        The 4^k sub-circuits of k cuts and the coefficient of each sub-circuit.
 
     """
-    cut_index_set = {cut.instruction_index for cut in cut_pairs}
-    cx_ordinal_by_instruction_index = _build_cx_ordinal_by_instruction_index(qc)
-    cut_cx_indices = _resolve_cut_cx_indices(
-        cut_pairs,
-        cx_ordinal_by_instruction_index,
-    )
+    cut_index_set = {cut.instruction_index for cut in cuts}
 
     sub_circuits: list[QuantumCircuit] = []
     coefficients: list[float] = []
@@ -195,259 +471,100 @@ def _cut(
         "Z": _translate_single_pauli_to_basis("Z", basis_gates),
     }
 
-    # Generate sub-circuits for all combinations of cut decompositions
-    for combination in product(_CX_DECOMPOSITION, repeat=len(cut_pairs)):
-        coefficient, term_by_index = _build_coefficient_and_term_map(
-            cut_pairs,
-            combination,
-        )
+    for combination in product(_CX_DECOMPOSITION, repeat=len(cuts)):
+        term_by_index = {
+            cut.instruction_index: (control_pauli, target_pauli)
+            for cut, (_, control_pauli, target_pauli) in zip(
+                cuts, combination, strict=True
+            )
+        }
         result = _build_decomposed_circuit(
-            qc,
+            circuit,
             cut_index_set,
             term_by_index,
             translated_pauli_ops,
         )
 
         sub_circuits.append(result)
-        coefficients.append(coefficient)
+        coefficients.append(math.prod(coefficient for coefficient, _, _ in combination))
 
-    return sub_circuits, coefficients, cut_cx_indices
+    return sub_circuits, coefficients
 
 
-# response
-class Qcxt(mitigator_pb2_grpc.QcxtService):
-    """Qcxt service implementation for gRPC."""
+def _should_apply_cut(  # ruff: ignore[too-many-arguments]
+    simulator: Simulator,
+    cut_input: _CutInput,
+    sub_circuits: list[QuantumCircuit],
+    coefficients: list[float],
+    shots: int,
+    *,
+    is_clifford: bool,
+) -> bool:
+    """Simulate whether the cut keeps the noiseless value and reduces the error.
 
-    def __init__(
-        self,
-        *,
-        max_cuts: int,
-        fidelity_threshold: float,
-        min_partition_ratio: float,
-    ) -> None:
-        if max_cuts < 0:
-            logger.warning("max_cuts=%d is negative; using 0 (no cuts).", max_cuts)
-            max_cuts = 0
-        if not 0.0 <= fidelity_threshold <= 1.0:
-            logger.warning(
-                "fidelity_threshold=%s is outside [0, 1].", fidelity_threshold
-            )
-        if not 0.0 <= min_partition_ratio <= _MAX_PARTITION_RATIO:
-            logger.warning(
-                "min_partition_ratio=%s is outside [0, 0.5]; the MIP is "
-                "infeasible and falls back to the lowest-fidelity cuts.",
-                min_partition_ratio,
-            )
-        self.max_cuts = max_cuts
-        self.fidelity_threshold = fidelity_threshold
-        self.min_partition_ratio = min_partition_ratio
+    Returns:
+        True if the cut should be applied, False otherwise.
 
-    def ReqQcxtPreProcess(  # type: ignore[override]  # ruff: ignore[invalid-function-name]
-        self,
-        request: ReqQcxtPreProcessRequest,
-        context: grpc.ServicerContext,  # ruff: ignore[unused-method-argument]
-    ) -> ReqQcxtPreProcessResponse:
-        """Handle gRPC request for preprocessing qcxt (gate-cutting) job.
+    """
+    bare_circuit = cut_input.bare_circuit
+    operator = cut_input.operator
+    bare_sub_circuits = [
+        sub_circuit.remove_final_measurements(inplace=False)
+        for sub_circuit in sub_circuits
+    ]
 
-        This method returns the transpiled subprograms, coefficients
-        and virtual couplings for estimation job.
-
-        Args:
-            request: The gRPC request containing the program,
-            device_info and shots for qcxt job.
-            context: The gRPC context for the request.
-
-        Returns:
-            The gRPC response containing the transpiled subprograms,
-            coefficients and virtual couplings for estimation job.
-
-        """
-        logger.info("start qcxt preprocess")
-        program = request.program
-        shots = request.shots
-        basis_gates = request.basis_gates
+    noiseless_expval = (
+        simulator.noiseless_stim_expval
+        if is_clifford
+        else simulator.noiseless_statevector_expval
+    )
+    noiseless_uncut = noiseless_expval([bare_circuit], operator, [1.0])
+    noiseless_cut = noiseless_expval(bare_sub_circuits, operator, coefficients)
+    tolerance = _NOISELESS_TOLERANCE * float(np.abs(operator.coeffs).sum())
+    difference = abs(noiseless_uncut - noiseless_cut)
+    if difference > tolerance:
         logger.debug(
-            "program:%s, shots:%s, basis_gates:%s",
-            request.program,
-            request.shots,
-            request.basis_gates,
+            "Cut skipped: noiseless value changed "
+            "(uncut=%f, cut=%f, diff=%.3e, tolerance=%.3e).",
+            noiseless_uncut,
+            noiseless_cut,
+            difference,
+            tolerance,
         )
-        try:
-            sub_programs, coefficients, selected_cuts = self._preprocess(
-                program, json.loads(request.device_info), shots, basis_gates
-            )
-            logger.debug(
-                "sub_programs:%s, coefficients:%s, selected_cuts:%s",
-                sub_programs,
-                coefficients,
-                selected_cuts,
-            )
-            return ReqQcxtPreProcessResponse(
-                sub_programs=sub_programs,
-                coefficients=coefficients,
-                virtual_couplings=[json.dumps(cut) for cut in selected_cuts],
-            )
-        except Exception:
-            logger.exception("Qcxt job preprocess failed. Exception occurred")
-        finally:
-            logger.info("finish qcxt preprocess")
+        return False
 
-    def ReqQcxtPostProcess(  # type: ignore[override]  # ruff: ignore[invalid-function-name]
-        self,
-        request: ReqQcxtPostProcessRequest,
-        context: grpc.ServicerContext,  # ruff: ignore[unused-method-argument]
-    ) -> ReqQcxtPostProcessResponse:
-        """Handle gRPC request for postprocessing estimation job.
+    # Stim drops non-Clifford gates, so the reference drops them too.
+    reference = (
+        noiseless_uncut
+        if is_clifford
+        else simulator.noiseless_stim_expval([bare_circuit], operator, [1.0])
+    )
+    noisy_uncut = simulator.noisy_expval([bare_circuit], operator, shots, [1.0])
+    noisy_cut = simulator.noisy_expval(bare_sub_circuits, operator, shots, coefficients)
+    error_uncut = abs(reference - noisy_uncut)
+    error_cut = abs(reference - noisy_cut)
 
-        This method returns the expected value and standard deviation calculated
-        from the given sub-expectation values, sub-standard deviations and
-        coefficients.
-
-        Args:
-            request: The gRPC request containing the sub_expvals, sub_stds and
-                coefficients for estimation job.
-            context: The gRPC context for the request.
-
-        Returns:
-            The gRPC response containing the expval and stds calculated for
-            estimation job.
-
-        """
-        sub_expvals = request.sub_expvals
-        sub_stds = request.sub_stds
-        coefficients = request.coefficients
-        try:
-            logger.info("start qcxt postprocess")
-            logger.debug(
-                "sub_expvals:%s, sub_stds:%s, coefficients:%s",
-                sub_expvals,
-                sub_stds,
-                coefficients,
-            )
-            exp_val, stds = self._postprocess(sub_expvals, sub_stds, coefficients)
-            logger.debug(
-                "expval:%f, stds:%f",
-                exp_val,
-                stds,
-            )
-            return ReqQcxtPostProcessResponse(exp_val=exp_val, stds=stds)
-        except Exception:
-            logger.exception("Qcxt job postprocess failed. Exception occurred")
-        finally:
-            logger.info("finish qcxt postprocess")
-
-    def _preprocess(
-        self,
-        program: str,
-        device_info: dict[str, Any],
-        shots: int,
-        basis_gates: list[str],
-    ) -> tuple[list[str], list[float], list[dict[str, Any]]]:
-        qc: QuantumCircuit = qasm3.loads(program)
-        gate_counts = qc.count_ops()
+    if not simulator.judge(
+        noiseless=reference, noisy_uncut=noisy_uncut, noisy_cut=noisy_cut
+    ):
         logger.debug(
-            "input QASM code is successfully transformed to QuantumCircuit. "
-            "Stats: qubits=%d, clbits=%d, CX_gate_count=%d",
-            qc.num_qubits,
-            qc.num_clbits,
-            gate_counts.get("cx", 0),
+            "Cut skipped: error not reduced (reference=%f, "
+            "noisy_uncut=%f (error=%f), noisy_cut=%f (error=%f)).",
+            reference,
+            noisy_uncut,
+            error_uncut,
+            noisy_cut,
+            error_cut,
         )
-
-        device_data = DeviceData.from_dict(device_info, qc)
-        if device_data is None:
-            logger.warning("Invalid device_info. Skipping qcxt.")
-            return [program], [1.0], []
-
-        # Select cuts based on the device data and circuit
-        selector = CutSelector(
-            device_data,
-            max_cuts=self.max_cuts,
-            cut_fidelity_threshold=self.fidelity_threshold,
-            min_partition_ratio=self.min_partition_ratio,
-        )
-        qc_graph = selector.circuit_to_graph(qc)
-        cut_pairs = selector.solve(qc_graph)
-
-        # If no cuts are selected, return the original circuit without cuts
-        if not cut_pairs:
-            logger.debug(
-                "No cuts selected. Returning the original circuit without cuts."
-            )
-            return [program], [1.0], []
-
-        logger.debug(
-            "Selected cuts as candidates: %s",
-            [
-                {
-                    "control": cut.control,
-                    "target": cut.target,
-                    "fidelity": cut.fidelity,
-                    "instruction_index": cut.instruction_index,
-                }
-                for cut in cut_pairs
-            ],
-        )
-
-        # Generate sub-circuits and coefficients based on the selected cuts
-        sub_circuits, coefficients, cut_cx_indices = _cut(qc, cut_pairs, basis_gates)
-        logger.debug(
-            "Generated %d sub-circuits by applying the selected cuts as candidates. ",
-            len(sub_circuits),
-        )
-
-        # Decide whether the selected cut actually reduces the noise-induced error
-        simulator = Simulator(device_data)
-        expval_ideal = simulator.calculate_expval([qc], shots, is_noisy_simulated=False)
-        expval_std = simulator.calculate_expval([qc], shots)
-        expval_cut = simulator.calculate_expval(sub_circuits, shots, coefficients)
-        logger.debug(
-            "Simulation results: expval_ideal=%f, expval_std=%f, expval_cut=%f",
-            expval_ideal,
-            expval_std,
-            expval_cut,
-        )
-
-        # Apply the cut only if it reduces the noise-induced error
-        if simulator.judge(
-            expval_ideal=expval_ideal, expval_std=expval_std, expval_cut=expval_cut
-        ):
-            logger.debug(
-                "The selected cuts will reduce the noise-induced error. "
-                "Proceeding with the cut circuits."
-            )
-        else:
-            # Fall back to the non-cut circuit
-            cut_pairs = []
-            cut_cx_indices = []
-            sub_circuits, coefficients = [qc], [1.0]
-            logger.debug(
-                "The selected cuts will not reduce the noise-induced error. "
-                "Falling back to the original circuit without cuts."
-            )
-
-        # Prepare the cut information to be sent back to the client
-        sub_programs = [qasm3.dumps(sub_qc) for sub_qc in sub_circuits]
-        selected_cuts = [
-            {
-                "control": cut.control,
-                "target": cut.target,
-                "fidelity": cut.fidelity,
-                "cx_index": cx_index,
-            }
-            for cut, cx_index in zip(cut_pairs, cut_cx_indices, strict=True)
-        ]
-
-        return sub_programs, coefficients, selected_cuts
-
-    def _postprocess(  # ruff: ignore[no-self-use]
-        self,
-        sub_expvals: list[float],
-        sub_stds: list[float],
-        coefficients: list[float],
-    ) -> tuple[np.float64, np.float64]:
-        coeffs = np.asarray(coefficients, dtype=np.float64)
-        expvals = np.asarray(sub_expvals, dtype=np.float64)
-        stds = np.asarray(sub_stds, dtype=np.float64)
-        exp_val = np.dot(coeffs, expvals)
-        std = np.dot(np.abs(coeffs), stds)
-        return exp_val, std
+        return False
+    logger.debug(
+        "Cut applied: sub_programs=%d, reference=%f, "
+        "noisy_uncut=%f (error=%f), noisy_cut=%f (error=%f).",
+        len(sub_circuits),
+        reference,
+        noisy_uncut,
+        error_uncut,
+        noisy_cut,
+        error_cut,
+    )
+    return True
