@@ -20,8 +20,14 @@ def setup_sampling_job():
     gctx.device.device_info = json.dumps(
         {
             "qubits": [
-                {"meas_error": {"prob_meas1_prep0": 0.01, "prob_meas0_prep1": 0.02}},
-                {"meas_error": {"prob_meas1_prep0": 0.03, "prob_meas0_prep1": 0.04}},
+                {
+                    "id": 10,
+                    "meas_error": {"prob_meas1_prep0": 0.01, "prob_meas0_prep1": 0.02},
+                },
+                {
+                    "id": 63,
+                    "meas_error": {"prob_meas1_prep0": 0.03, "prob_meas0_prep1": 0.04},
+                },
             ]
         }
     )
@@ -33,6 +39,7 @@ def setup_sampling_job():
     job.job_type = "sampling"
     job.mitigation_info = {"ro_error_mitigation": "pseudo_inverse"}
     job.program = ["OPENQASM 3.0;\n"]
+    job.transpile_result = None
     job.result.sampling.counts = {"00": 500, "01": 300, "10": 150, "11": 50}
 
     return gctx, jctx, job
@@ -53,6 +60,8 @@ async def test_post_process_sampling_calls_grpc_and_updates_counts(
     mitigation_step: ReadoutErrorMitigationStep,
 ) -> None:
     gctx, jctx, job = setup_sampling_job
+    executed_program = "OPENQASM 3.0; bit[2] c; c[0] = measure $63; c[1] = measure $10;"
+    job.transpile_result = SimpleNamespace(transpiled_program=executed_program)
     mitigation_step._stub.ReqMitigation.return_value = SimpleNamespace(
         counts={"00": 480, "01": 320, "10": 140, "11": 60},
         quasi_probabilities={
@@ -71,8 +80,8 @@ async def test_post_process_sampling_calls_grpc_and_updates_counts(
     request = mitigation_step._stub.ReqMitigation.call_args.args[0]
 
     assert dict(request.counts) == {"00": 500, "01": 300, "10": 150, "11": 50}
-    assert request.program == "OPENQASM 3.0;\n"
-    assert len(request.device_topology.qubits) == 2
+    assert request.program == executed_program
+    assert [qubit.id for qubit in request.device_topology.qubits] == [10, 63]
     assert request.device_topology.qubits[0].mes_error.p0m1 == pytest.approx(0.01)
     assert request.device_topology.qubits[0].mes_error.p1m0 == pytest.approx(0.02)
     assert request.device_topology.qubits[1].mes_error.p0m1 == pytest.approx(0.03)
@@ -138,6 +147,8 @@ async def test_post_process_estimation_child_updates_expectation_values(
     mitigation_step._stub.ReqExpectationValueMitigation.assert_awaited_once()
     request = mitigation_step._stub.ReqExpectationValueMitigation.call_args.args[0]
     assert list(request.paulis) == ["XX", "II"]
+    assert request.program == job.program[0]
+    assert [qubit.id for qubit in request.device_topology.qubits] == [10, 63]
     assert job.result.sampling.counts == original_counts
     assert jctx[ESTIMATION_EXPECTATION_VALUES_KEY] == [0.8, 1.0]
     assert jctx[ESTIMATION_STANDARD_DEVIATION_UPPER_BOUNDS_KEY] == [0.03, 0.0]

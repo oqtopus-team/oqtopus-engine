@@ -76,6 +76,16 @@ between measured qubits and classical bits. This is necessary because count
 bit-string order does not by itself identify the physical qubit associated with
 each bit.
 
+Core sends the program selected for device execution and includes each
+calibration entry's topology qubit ID. Mitigator looks up calibration by ID,
+not by position, so the topology can omit unused qubit IDs or list them in
+any order. A measured qubit without calibration is an error.
+
+Deploy the ID-aware Mitigator before updating Core. Older Mitigator versions
+ignore the IDs and can apply incorrect calibration or fail for sparse topology.
+The updated Mitigator retains positional lookup for legacy Core requests, which
+omit all qubit IDs; sparse topology remains unsafe until Core is also updated.
+
 The selected layout records:
 
 - physical qubit indices in classical-bit order

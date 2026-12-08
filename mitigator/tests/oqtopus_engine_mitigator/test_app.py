@@ -50,6 +50,32 @@ def test_get_measured_qubits_multiple_measures():
     assert actual == expected
 
 
+def test_ro_error_mitigation_uses_sparse_qubit_ids(error_mitigator):
+    topology = mitigator_pb2.DeviceTopology(
+        qubits=[
+            mitigator_pb2.Qubit(id=63, mes_error=mitigator_pb2.MesError(p0m1=0.1)),
+            mitigator_pb2.Qubit(id=10, mes_error=mitigator_pb2.MesError()),
+        ],
+    )
+    program = "OPENQASM 3.0; bit[2] c; c[0] = measure $10; c[1] = measure $63;"
+    counts = {"00": 900, "10": 100}
+
+    _, quasi = error_mitigator.ro_error_mitigation_with_quasi_probabilities(
+        topology, counts, program
+    )
+    expectation, _, _ = error_mitigator.ro_error_mitigation_expectation_values(
+        topology, counts, program, ["ZI"]
+    )
+
+    assert quasi["00"] == pytest.approx(1.0)
+    assert expectation == pytest.approx([1.0])
+
+    with pytest.raises(ValueError, match="No readout calibration for measured qubit 1"):
+        error_mitigator.ro_error_mitigation(
+            topology, {"0": 1}, "OPENQASM 3.0; bit c; c = measure $1;"
+        )
+
+
 def test_ro_error_mitigation_expectation_values(error_mitigator):
     device_topology = DeviceTopology(
         name="sc",
@@ -193,11 +219,14 @@ def test_req_expectation_value_mitigation_returns_expectation_values(
 def test_req_mitigation_returns_quasi_probabilities(
     error_mitigator: ErrorMitigator,
 ):
-    circuit = QuantumCircuit(1, 1)
-    circuit.measure(0, 0)
+    circuit = QuantumCircuit(2, 1)
+    circuit.measure(1, 0)
     request = mitigator_pb2.ReqMitigationRequest(  # type: ignore[attr-defined]
         device_topology=mitigator_pb2.DeviceTopology(  # type: ignore[attr-defined]
             qubits=[
+                mitigator_pb2.Qubit(  # type: ignore[attr-defined]
+                    mes_error=mitigator_pb2.MesError(),  # type: ignore[attr-defined]
+                ),
                 mitigator_pb2.Qubit(  # type: ignore[attr-defined]
                     mes_error=mitigator_pb2.MesError(  # type: ignore[attr-defined]
                         p0m1=0.1, p1m0=0.0

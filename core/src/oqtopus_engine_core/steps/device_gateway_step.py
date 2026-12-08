@@ -36,7 +36,13 @@ def _collect_status_update_targets(job: Job) -> list[Job]:
     return resolve_repository_jobs(job)
 
 
-def _select_program(job: Job) -> str:
+def select_execution_program(job: Job) -> str:
+    """Select the program sent to the device for execution.
+
+    Returns:
+        The transpiled program when present, otherwise the input program.
+
+    """
     transpile_result = job.transpile_result
     if transpile_result is None or transpile_result.transpiled_program is None:
         return job.program[0]  # type: ignore[index]
@@ -152,7 +158,7 @@ class DeviceGatewayStep(Step):
             job_request = qpu_pb2.CallJobRequest(  # type: ignore[attr-defined]
                 job_id=job.job_id,
                 shots=job.shots,
-                program=_select_program(job),
+                program=select_execution_program(job),
             )
             logger.info(
                 "CallJob request",

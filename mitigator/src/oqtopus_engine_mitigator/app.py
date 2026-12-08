@@ -55,6 +55,9 @@ class _MeasurementError(typing.Protocol):
 
 class _Qubit(typing.Protocol):
     @property
+    def id(self) -> int: ...
+
+    @property
     def mes_error(self) -> _MeasurementError: ...
 
 
@@ -468,8 +471,17 @@ def create_local_readout_mitigator(
     with tracer.start_as_current_span(
         "mitigator.ro_error_mitigation.build_calibration"
     ):
+        qubits_by_id = {qubit.id: qubit for qubit in device_topology.qubits}
+        if qubits_by_id.keys() == {0}:
+            qubits_by_id = dict(enumerate(device_topology.qubits))
+        if len(qubits_by_id) != len(device_topology.qubits):
+            message = "Device topology contains duplicate qubit IDs."
+            raise ValueError(message)
         for qubit_id in layout.qubits:
-            mes_error = device_topology.qubits[qubit_id].mes_error
+            if qubit_id not in qubits_by_id:
+                message = f"No readout calibration for measured qubit {qubit_id}."
+                raise ValueError(message)
+            mes_error = qubits_by_id[qubit_id].mes_error
             assignment_matrices.append(
                 np.array(
                     [

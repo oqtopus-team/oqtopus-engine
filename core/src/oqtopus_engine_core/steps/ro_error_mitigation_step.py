@@ -19,6 +19,7 @@ from oqtopus_engine_core.interfaces.mitigator_interface.v1 import (
     mitigator_pb2,
     mitigator_pb2_grpc,
 )
+from oqtopus_engine_core.steps.device_gateway_step import select_execution_program
 from oqtopus_engine_core.steps.estimator_step import (
     ESTIMATION_BEFORE_EXPECTATION_VALUES_KEY,
     ESTIMATION_EXPECTATION_VALUES_KEY,
@@ -226,7 +227,10 @@ class ReadoutErrorMitigationStep(Step):
                     p0m1=float(qubit["meas_error"]["prob_meas1_prep0"]),
                     p1m0=float(qubit["meas_error"]["prob_meas0_prep1"]),
                 )
-                qubit_pb = mitigator_pb2.Qubit(mes_error=mes_error)  # type: ignore[attr-defined]
+                qubit_pb = mitigator_pb2.Qubit(  # type: ignore[attr-defined]
+                    id=int(qubit["id"]),
+                    mes_error=mes_error,
+                )
                 qubits_pb.append(qubit_pb)
 
             device_topology = mitigator_pb2.DeviceTopology(qubits=qubits_pb)  # type: ignore[attr-defined]
@@ -240,12 +244,13 @@ class ReadoutErrorMitigationStep(Step):
 
             sampling, orig_counts = _require_sampling_result(job)
             paulis: list[str] = jctx.get(ESTIMATION_PAULIS_KEY, [])
+            program = select_execution_program(job)
 
             if paulis:
                 request = mitigator_pb2.ReqExpectationValueMitigationRequest(  # type: ignore[attr-defined]
                     device_topology=device_topology,
                     counts=orig_counts,
-                    program=job.program[0],  # type: ignore[index]
+                    program=program,
                     paulis=paulis,
                 )
                 logger.info(
@@ -277,7 +282,7 @@ class ReadoutErrorMitigationStep(Step):
                 request = mitigator_pb2.ReqMitigationRequest(  # type: ignore[attr-defined]
                     device_topology=device_topology,
                     counts=orig_counts,
-                    program=job.program[0],  # type: ignore[index]
+                    program=program,
                 )
                 logger.info(
                     "ReqMitigation request",
