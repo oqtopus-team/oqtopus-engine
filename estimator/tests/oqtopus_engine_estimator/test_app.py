@@ -138,6 +138,63 @@ def test_preprocess_preserves_source_paulis_across_mapping(estimator):
     assert grouped_operators[2] == [["Y 1 Z 2"], ["X 0 X 1"]]
 
 
+@pytest.mark.parametrize(
+    ("qasm_code", "mapping_list", "operator", "expected_qubit"),
+    [
+        ('OPENQASM 3.0; include "stdgates.inc";', [7], "Z 0", 7),
+        ('OPENQASM 3.0; include "stdgates.inc";', [63], "Z 0", 63),
+        ('OPENQASM 3.0; include "stdgates.inc"; x $0;', [0, 7], "Z 1", 7),
+        ('OPENQASM 3.0; include "stdgates.inc"; x $0;', [7, 0], "Z 0", 7),
+    ],
+)
+def test_preprocess_preserves_optimized_away_qubits(
+    estimator, qasm_code, mapping_list, operator, expected_qubit
+):
+    qasms, grouped_operators = estimator._preprocess(
+        qasm_code,
+        str([(operator, 1.0)]),
+        ["cx", "id", "rz", "sx", "x", "reset", "delay", "measure"],
+        mapping_list,
+    )
+
+    circuit = qasm3.loads(qasms[0])
+    measured_qubits = [
+        circuit.find_bit(instruction.qubits[0]).index
+        for instruction in circuit.data
+        if instruction.operation.name == "measure"
+    ]
+    assert measured_qubits == [expected_qubit]
+    assert json.loads(grouped_operators)[2] == [[operator]]
+
+
+def test_preprocess_optimized_away_qubit_expectation_value(estimator):
+    qasms, grouped_operators = estimator._preprocess(
+        'OPENQASM 3.0; include "stdgates.inc"; x $0;',
+        '[["Z 0 Z 1", 1.0]]',
+        ["cx", "id", "rz", "sx", "x", "reset", "delay", "measure"],
+        [7, 0],
+    )
+    circuit = qasm3.loads(qasms[0])
+    result = StatevectorSampler().run([circuit], shots=128).result()
+    counts = result[0].data[circuit.cregs[0].name].get_counts()
+
+    expectation, _ = estimator._postprocess(
+        [estimator_pb2.Counts(counts=counts)], grouped_operators
+    )
+
+    assert expectation == pytest.approx(-1.0)
+
+
+def test_preprocess_rejects_operator_outside_logical_qubits(estimator):
+    with pytest.raises(ParameterValueError, match="specified operator is invalid"):
+        estimator._preprocess(
+            'OPENQASM 3.0; include "stdgates.inc";',
+            '[["Z 1", 1.0]]',
+            ["cx", "id", "rz", "sx", "x", "reset", "delay", "measure"],
+            [7],
+        )
+
+
 def test_preprocess_canonicalizes_and_combines_duplicate_source_paulis(estimator):
     qasm_code = (
         'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[2] q;\nh q[0];\n'

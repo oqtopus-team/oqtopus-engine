@@ -11,6 +11,7 @@ from grpc_reflection.v1alpha import reflection  # type: ignore[import-untyped]
 from opentelemetry import trace
 from oqtopus_util.config import load_config, setup_logging
 from qiskit import QuantumCircuit, qasm3  # type: ignore[import-untyped]
+from qiskit.circuit import Qubit  # type: ignore[import-untyped]
 from qiskit.exceptions import QiskitError  # type: ignore[import-untyped]
 from qiskit.primitives import (  # type: ignore[import-untyped]
     BackendEstimatorV2 as BackendEstimator,
@@ -248,6 +249,17 @@ class Estimator(estimator_pb2_grpc.EstimatorServiceServicer):
         with tracer.start_as_current_span("estimator._preprocess.qasm_parse") as span:
             qc: QuantumCircuit = qasm3.loads(qasm_code)
             qc.remove_final_measurements()
+            if mapping_list:
+                required_qubits = max(len(mapping_list), max(mapping_list) + 1)
+                if required_qubits > qc.num_qubits:
+                    expanded = QuantumCircuit()
+                    expanded.add_bits([Qubit() for _ in range(required_qubits)])
+                    expanded.add_bits(qc.clbits)
+                    expanded.add_register(*qc.cregs)
+                    expanded.compose(qc, inplace=True)
+                    if qc.layout is not None:
+                        expanded.ensure_physical()
+                    qc = expanded
             gate_counts = qc.count_ops()
             if span.is_recording():
                 span.set_attribute("estimator.circuit.num_qubits", qc.num_qubits)
@@ -268,7 +280,7 @@ class Estimator(estimator_pb2_grpc.EstimatorServiceServicer):
             )
 
         with tracer.start_as_current_span("estimator._preprocess.operator") as span:
-            op = create_qiskit_operator(operators, qc.num_qubits)
+            op = create_qiskit_operator(operators, len(mapping_list) or qc.num_qubits)
             if span.is_recording():
                 span.set_attribute("estimator.operator.num_terms", len(op))
             logger.debug(
@@ -277,10 +289,6 @@ class Estimator(estimator_pb2_grpc.EstimatorServiceServicer):
             )
             if len(mapping_list) == 0:
                 mapping_list = list(range(qc.num_qubits))
-            elif len(mapping_list) != qc.num_qubits:
-                full_indices = list(range(max(mapping_list) + 1))
-                missing_list = list(set(full_indices) - set(mapping_list))
-                mapping_list = list(mapping_list) + missing_list
             mapped_observable = op.apply_layout(mapping_list, num_qubits=qc.num_qubits)
             logger.debug(
                 "Qubit mapping applied to observable",
