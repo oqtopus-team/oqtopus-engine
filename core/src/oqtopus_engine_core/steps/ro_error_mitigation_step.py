@@ -117,7 +117,7 @@ class ReadoutErrorMitigationStep(Step):
         mitigator_address: Address of the gRPC mitigator service.
 
     Methods:
-        pre_process: Placeholder that performs no operation for this step.
+        pre_process: Validates the requested readout mitigation method.
         post_process: Sends measurement data to mitigator service via gRPC.
 
     """
@@ -152,11 +152,9 @@ class ReadoutErrorMitigationStep(Step):
         self,
         gctx: GlobalContext,  # noqa: ARG002
         jctx: JobContext,  # noqa: ARG002
-        job: Job,  # noqa: ARG002
+        job: Job,
     ) -> StepResult:
-        """Pre-process the job before error mitigation.
-
-        Do nothing.
+        """Validate the requested readout mitigation method.
 
         Args:
             gctx: The global context.
@@ -166,7 +164,14 @@ class ReadoutErrorMitigationStep(Step):
         Returns:
             StepResult: NONE directive — the pipeline continues normally.
 
+        Raises:
+            ValueError: If the requested method is unsupported.
+
         """
+        method = job.mitigation_info.get("ro_error_mitigation")
+        if method is not None and method != "pseudo_inverse":
+            message = f"unsupported readout error mitigation method: {method!r}"
+            raise ValueError(message)
         return StepResult()
 
     async def post_process(

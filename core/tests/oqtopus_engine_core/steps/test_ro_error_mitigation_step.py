@@ -4,6 +4,12 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from oqtopus_engine_core.buffers import QueueBuffer
+from oqtopus_engine_core.framework import Job, JobContext, Step
+from oqtopus_engine_core.framework.pipeline import PipelineExecutor, StepPhase
+from oqtopus_engine_core.handlers.fail_job_repository_handler import (
+    FailJobRepositoryHandler,
+)
 from oqtopus_engine_core.interfaces.mitigator_interface.v1 import mitigator_pb2
 from oqtopus_engine_core.steps.estimator_step import (
     ESTIMATION_EXPECTATION_VALUES_KEY,
@@ -114,6 +120,80 @@ async def test_post_process_skips_when_mitigation_is_unset(
 
     mitigation_step._stub.ReqMitigation.assert_not_awaited()
     assert job.result.sampling.counts == original_counts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mitigation_info",
+    [{}, {"ro_error_mitigation": None}, {"ro_error_mitigation": "pseudo_inverse"}],
+)
+async def test_pre_process_accepts_supported_methods(
+    setup_sampling_job,
+    mitigation_step: ReadoutErrorMitigationStep,
+    mitigation_info: dict,
+) -> None:
+    gctx, jctx, job = setup_sampling_job
+    job.mitigation_info = mitigation_info
+
+    await mitigation_step.pre_process(gctx, jctx, job)
+
+    mitigation_step._stub.ReqMitigation.assert_not_awaited()
+    mitigation_step._stub.ReqExpectationValueMitigation.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("job_type", ["sampling", "multi_manual", "estimation"])
+@pytest.mark.parametrize("method", ["invalid_method", "", 0, False, [], {}])
+async def test_pre_process_rejects_unsupported_methods(
+    setup_sampling_job,
+    mitigation_step: ReadoutErrorMitigationStep,
+    job_type: str,
+    method: object,
+) -> None:
+    gctx, jctx, job = setup_sampling_job
+    job.job_type = job_type
+    job.mitigation_info = {"ro_error_mitigation": method}
+
+    with pytest.raises(ValueError, match="unsupported readout error mitigation method"):
+        await mitigation_step.pre_process(gctx, jctx, job)
+
+    mitigation_step._stub.ReqMitigation.assert_not_awaited()
+    mitigation_step._stub.ReqExpectationValueMitigation.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("job_type", ["sampling", "multi_manual", "estimation"])
+async def test_invalid_method_fails_job_before_gateway(
+    mitigation_step: ReadoutErrorMitigationStep,
+    job_type: str,
+) -> None:
+    job = Job(
+        job_id="job-1",
+        repository_job_id="job-1",
+        device_id="test-device",
+        shots=100,
+        job_type=job_type,
+        input="test-input",
+        program=[],
+        transpiler_info={},
+        simulator_info={},
+        mitigation_info={"ro_error_mitigation": "invalid_method"},
+        status="ready",
+    )
+    gctx = MagicMock()
+    gctx.job_repository.update_job_status_ordered = AsyncMock()
+    gateway = MagicMock(spec=Step)
+    gateway.pre_process = AsyncMock()
+    executor = PipelineExecutor(
+        [mitigation_step, gateway], QueueBuffer(), FailJobRepositoryHandler()
+    )
+
+    await executor._run_from(StepPhase.PRE_PROCESS, 0, gctx, JobContext(), job)
+
+    assert job.status == "failed"
+    assert job.message == "unsupported readout error mitigation method: 'invalid_method'"
+    gctx.job_repository.update_job_status_ordered.assert_awaited_once_with(job)
+    gateway.pre_process.assert_not_awaited()
 
 
 @pytest.mark.asyncio
