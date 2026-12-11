@@ -19,6 +19,7 @@ from oqtopus_engine_core.interfaces.mitigator_interface.v1 import (
     mitigator_pb2,
     mitigator_pb2_grpc,
 )
+from oqtopus_engine_core.steps.device_gateway_step import select_execution_program
 from oqtopus_engine_core.steps.estimator_step import (
     ESTIMATION_BEFORE_EXPECTATION_VALUES_KEY,
     ESTIMATION_EXPECTATION_VALUES_KEY,
@@ -267,7 +268,7 @@ class ReadoutErrorMitigationStep(Step):
             request = mitigator_pb2.ReqExpectationValueMitigationRequest(  # type: ignore[attr-defined]
                 device_topology=device_topology,
                 counts=orig_counts,
-                program=job.program[0],  # type: ignore[index]
+                program=select_execution_program(job),
                 paulis=paulis,
             )
             logger.info(
@@ -299,7 +300,7 @@ class ReadoutErrorMitigationStep(Step):
             request = mitigator_pb2.ReqMitigationRequest(  # type: ignore[attr-defined]
                 device_topology=device_topology,
                 counts=orig_counts,
-                program=job.program[0],  # type: ignore[index]
+                program=select_execution_program(job),
             )
             logger.info(
                 "ReqMitigation request",

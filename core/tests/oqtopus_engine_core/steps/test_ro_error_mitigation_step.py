@@ -39,6 +39,7 @@ def setup_sampling_job():
     job.job_type = "sampling"
     job.mitigation_info = {"ro_error_mitigation": "pseudo_inverse"}
     job.program = ["OPENQASM 3.0;\n"]
+    job.transpile_result = None
     job.result.sampling.counts = {"00": 500, "01": 300, "10": 150, "11": 50}
 
     return gctx, jctx, job
@@ -102,6 +103,63 @@ async def test_post_process_sampling_calls_grpc_and_updates_counts(
             }
         }
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("job_type", "paulis"),
+    [("sampling", []), ("multi_manual", []), ("sampling", ["ZZ"])],
+    ids=["sampling", "multi-manual", "estimation-child"],
+)
+async def test_post_process_uses_executed_program(
+    setup_sampling_job,
+    mitigation_step: ReadoutErrorMitigationStep,
+    job_type: str,
+    paulis: list[str],
+) -> None:
+    gctx, _, job = setup_sampling_job
+    job.job_type = job_type
+    job.program = ["original first program", "original second program"]
+    job.transpile_result = SimpleNamespace(transpiled_program="executed program")
+    mitigation_step._stub.ReqMitigation.return_value = SimpleNamespace(
+        counts={"00": 1000}, mitigation_details_available=False
+    )
+    mitigation_step._stub.ReqExpectationValueMitigation.return_value = SimpleNamespace(
+        expectation_values=[1.0],
+        standard_deviation_upper_bounds=[0.0],
+        mitigation_details_available=False,
+    )
+
+    await mitigation_step.post_process(
+        gctx, JobContext({ESTIMATION_PAULIS_KEY: paulis}), job
+    )
+
+    stub = (
+        mitigation_step._stub.ReqExpectationValueMitigation
+        if paulis
+        else mitigation_step._stub.ReqMitigation
+    )
+    assert stub.call_args.args[0].program == "executed program"
+
+
+@pytest.mark.asyncio
+async def test_post_process_multi_manual_uses_untranspiled_combined_program(
+    setup_sampling_job,
+    mitigation_step: ReadoutErrorMitigationStep,
+) -> None:
+    gctx, jctx, job = setup_sampling_job
+    job.job_type = "multi_manual"
+    job.program = ["first program", "second program"]
+    job.combined_program = "combined program"
+    mitigation_step._stub.ReqMitigation.return_value = SimpleNamespace(
+        counts={"10": 1000}, mitigation_details_available=False
+    )
+
+    await mitigation_step.post_process(gctx, jctx, job)
+
+    assert mitigation_step._stub.ReqMitigation.call_args.args[0].program == (
+        "combined program"
+    )
 
 
 @pytest.mark.asyncio
