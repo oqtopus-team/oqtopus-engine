@@ -9,6 +9,7 @@ is the entry point for the supported methods and their method-specific designs.
 | Method | Target | Processing model | Status |
 | --- | --- | --- | --- |
 | [Local readout-error mitigation](./readout_mitigation/overview.md) | Sampling and estimation | Correct measurement results during post-process | Supported |
+| [qCxT (Gate Cutting)](./qCxT/overview.md) | Estimation | Transform circuit and split/join execution | Supported |
 
 Only implemented methods are listed as supported. Design details for a method
 belong to that method's pages rather than this overview.
@@ -40,6 +41,7 @@ making the current readout-mitigation flow a contract for future methods.
 - [Readout Error Mitigation](./readout_mitigation/overview.md)
   - [Sampling REM](./readout_mitigation/sampling.md)
   - [Estimation REM](./readout_mitigation/estimation.md)
+- [qCxT (Gate Cutting)](./qCxT/overview.md)
 
 ## 4. Related Features
 
