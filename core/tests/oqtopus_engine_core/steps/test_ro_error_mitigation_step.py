@@ -162,6 +162,23 @@ async def test_pre_process_rejects_unsupported_methods(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["invalid_method", "", 0, False, [], {}])
+async def test_post_process_rejects_unsupported_methods(
+    setup_sampling_job,
+    mitigation_step: ReadoutErrorMitigationStep,
+    method: object,
+) -> None:
+    gctx, jctx, job = setup_sampling_job
+    job.mitigation_info = {"ro_error_mitigation": method}
+
+    with pytest.raises(ValueError, match="unsupported readout error mitigation method"):
+        await mitigation_step.post_process(gctx, jctx, job)
+
+    mitigation_step._stub.ReqMitigation.assert_not_awaited()
+    mitigation_step._stub.ReqExpectationValueMitigation.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("job_type", ["sampling", "multi_manual", "estimation"])
 async def test_invalid_method_fails_job_before_gateway(
     mitigation_step: ReadoutErrorMitigationStep,
