@@ -8,11 +8,11 @@ sampling and estimation result paths.
 
 A job enables local REM by setting `mitigation_info.ro_error_mitigation` to
 `pseudo_inverse`. Jobs without a configured readout-mitigation method pass
-through unchanged.
+through unchanged. Unsupported values fail the job before device execution.
 
-`ReadoutErrorMitigationStep` performs no pre-process operation. It runs during
-post-process, after a device has returned measurement counts. The step handles
-these cases:
+`ReadoutErrorMitigationStep` validates the method during pre-process and runs
+mitigation during post-process, after a device has returned measurement counts.
+The step handles these cases:
 
 - A normal `sampling` job uses the counts path.
 - A `multi_manual` job uses the counts path for its combined sampling result.
