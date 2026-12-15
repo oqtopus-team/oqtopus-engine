@@ -11,6 +11,11 @@ decomposition coefficients to recover an estimate with improved accuracy.
 A job enables qCxT by setting `mitigation_info.qcxt` to `True`. Jobs without
 qCxT enabled pass through unchanged.
 
+Whether qCxT is run is decided only by whether the user has enabled it with
+`mitigation_info.qcxt`. It does not depend on the transpiler setting: qCxT runs
+when the user enables it, even if no transpiler is specified, and is not run
+when the user does not enable it.
+
 `QcxtStep` performs circuit decomposition during pre-process, before the job
 reaches the device. It splits an estimation job into child jobs, each
 representing a subcircuit obtained by replacing selected CX gates with
