@@ -248,7 +248,7 @@ class Qcxt(mitigator_pb2_grpc.QcxtService):
         ):
             return uncut
 
-        sub_programs = [qasm3.dumps(sub_circuit) for sub_circuit in sub_circuits]
+        sub_programs = [_dump_subcircuit(sub_circuit) for sub_circuit in sub_circuits]
         virtual_couplings = [
             {
                 "control": cut.control,
@@ -447,6 +447,28 @@ def _build_decomposed_circuit(
             result.append(instruction)
 
     return result
+
+
+def _dump_subcircuit(circuit: QuantumCircuit) -> str:
+    """Export a cut circuit while preserving its physical qubit count.
+
+    Returns:
+        OpenQASM 3 for the Estimator.
+
+    """
+    # Consider a physical circuit with no qubit register declaration:
+    #   OPENQASM 3.0;
+    #   include "stdgates.inc";
+    #   cx $0, $1;
+    # The I ⊗ I term of the CX decomposition removes both qubit references.
+    # Without a mapping, the Estimator would reload this as a zero-qubit circuit.
+    # A trailing "barrier $1;" preserves the width of two qubits on import.
+    # The Estimator then removes the barrier before adding measurements.
+    if circuit.layout is not None and circuit.num_qubits:
+        last = circuit.qubits[-1]
+        if not any(last in instruction.qubits for instruction in circuit.data):
+            circuit.barrier(last)
+    return qasm3.dumps(circuit)
 
 
 def _cut(

@@ -118,6 +118,7 @@ def test_preprocess_applies_cut_when_judge_true(qcxt: Qcxt):
         len(sub_programs) == 4
     )  # max_cuts=1 forces 1 cut, resulting in 4 sub-programs.
     assert len(coefficients) == 4
+    assert all("barrier" not in program for program in sub_programs)
     assert len(virtual_couplings) == 1
     cut = virtual_couplings[0]
     assert cut["control"] == 0
@@ -299,25 +300,42 @@ def test_preprocess_keeps_physical_qubit_notation(qcxt: Qcxt):
         assert "$9" in program
         assert "$11" in program
         assert "measure" in program
+        assert "barrier" not in program
 
 
-def test_cut_preserves_observable_qubit_without_mapping_or_measurements(qcxt: Qcxt):
-    program = 'OPENQASM 3.0; include "stdgates.inc"; cx $9, $11;'
+@pytest.mark.parametrize(
+    ("control", "target", "device_info"),
+    [
+        (0, 1, make_device_info(coupling_fidelity=0.90)),
+        (9, 11, make_physical_device_info(coupling_fidelity=0.90)),
+    ],
+)
+def test_cut_preserves_observable_qubit_without_mapping_or_measurements(
+    qcxt: Qcxt, control: int, target: int, device_info: dict
+):
+    program = f'OPENQASM 3.0; include "stdgates.inc"; cx ${control}, ${target};'
     # Without a layout, the Estimator infers the width from each exported QASM.
     with patch.object(Simulator, "judge", return_value=True):
         sub_programs, _, cuts = qcxt._preprocess(
             program,
-            make_physical_device_info(coupling_fidelity=0.90),
+            device_info,
             1000,
             BASIS_GATES,
-            '[["Z 11", 1.0]]',
+            f'[["Z {target}", 1.0]]',
             [],
         )
 
     assert len(cuts) == 1
     assert len(sub_programs) == 4
     for sub_program in sub_programs:
-        assert qasm3.loads(sub_program).num_qubits >= 12, sub_program
+        circuit = qasm3.loads(sub_program)
+        assert circuit.layout is not None
+        assert circuit.num_qubits == target + 1
+        # Only the two terms without an X on the target need a barrier.
+        assert circuit.count_ops().get("barrier", 0) == int("x" not in circuit.count_ops())
+        circuit.remove_final_measurements()
+        assert circuit.num_qubits == target + 1
+        assert "barrier" not in circuit.count_ops()
 
 
 @pytest.mark.parametrize(
