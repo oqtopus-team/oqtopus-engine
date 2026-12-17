@@ -1,3 +1,4 @@
+import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -19,6 +20,9 @@ from oqtopus_engine_core.framework import (
 from oqtopus_engine_core.framework.context import GlobalContext
 from oqtopus_engine_core.framework.model import TranspileResult
 from oqtopus_engine_core.framework.pipeline import StepPhase
+from oqtopus_engine_core.handlers import FailJobRepositoryHandler
+from oqtopus_engine_core.steps.estimator_step import EstimatorStep
+from oqtopus_engine_core.steps.job_repository_update_step import JobRepositoryUpdateStep
 from oqtopus_engine_core.steps.qcxt_step import (
     QCXT_CHILD_INDEX_KEY,
     QCXT_JOIN_INFO_KEY,
@@ -481,3 +485,73 @@ async def test_split_and_join_flow(step: QcxtStep) -> None:
             ("post_process", 1),
             ("post_process", 0),
         ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_first", [None, True, False], ids=["success", "early", "late"])
+async def test_nested_estimation_preserves_sibling_execution(step, fail_first):
+    """A failed sampling job prevents both ancestor joins, but siblings finish."""
+    root = _make_qcxt_job()
+    root.status = "ready"
+    gctx = GlobalContext(config={})
+    gctx.device = SimpleNamespace(device_info=DUMMY_DEVICE_INFO)
+    gctx.job_repository = AsyncMock()
+    estimator = EstimatorStep()
+    estimator._stub.ReqEstimationPreProcess = AsyncMock(
+        return_value=SimpleNamespace(
+            qasm_codes=["measure-x", "measure-z"],
+            grouped_operators='[[["X"], ["Z"]], [[1.0], [1.0]]]',
+        )
+    )
+    failed = asyncio.Event()
+    siblings_finished = asyncio.Event()
+
+    class SamplingStep(Step):
+        async def pre_process(self, gctx, jctx, job):
+            if fail_first is not None and job.job_id.endswith("-qcxt-0-estimation-1"):
+                if not fail_first:
+                    await siblings_finished.wait()
+                raise RuntimeError("sampling failed")
+            if fail_first:
+                await failed.wait()
+            job.result.sampling.counts = {"0": job.shots}
+            return StepResult()
+
+        async def post_process(self, gctx, jctx, job):
+            return StepResult()
+
+    async def record_status(job):
+        if job.status == "failed":
+            failed.set()
+
+    async def record_estimate(request):
+        if estimator._stub.ReqEstimationPostProcess.await_count == 3:
+            siblings_finished.set()
+        return SimpleNamespace(expval=0.2, stds=0.1)
+
+    estimator._stub.ReqEstimationPostProcess = AsyncMock(side_effect=record_estimate)
+    gctx.job_repository.update_job_status_ordered.side_effect = record_status
+    executor = PipelineExecutor(
+        [JobRepositoryUpdateStep(), step, estimator, SamplingStep()],
+        QueueBuffer(),
+        exception_handler=FailJobRepositoryHandler(),
+    )
+    async with asyncio.timeout(5):
+        await executor._run_from(StepPhase.PRE_PROCESS, 0, gctx, JobContext(), root)
+
+    assert not executor._pending_children
+    gctx.job_repository.update_job_status_ordered.assert_awaited_once_with(root)
+    assert len(root.children) == 4
+    assert all(child.status == "succeeded" for child in root.children[1:])
+    if fail_first is None:
+        assert root.status == root.children[0].status == "succeeded"
+        assert estimator._stub.ReqEstimationPostProcess.await_count == 4
+        step._stub.ReqQcxtPostProcess.assert_awaited_once()
+        gctx.job_repository.upload_job_outputs.assert_awaited_once()
+    else:
+        assert root.status == root.children[0].status == "failed"
+        assert root.message == "sampling failed"
+        assert [leaf.status for leaf in root.children[0].children] == ["succeeded", "failed"]
+        assert estimator._stub.ReqEstimationPostProcess.await_count == 3
+        step._stub.ReqQcxtPostProcess.assert_not_awaited()
+        gctx.job_repository.upload_job_outputs.assert_not_awaited()
