@@ -47,10 +47,10 @@ def _build_child_job(
     program: str,
     transpile_result: TranspileResult,
 ) -> Job:
-    """Create an internal sampling child job for a single measurement circuit.
+    """Create an internal estimation child job for one qCxT subcircuit.
 
     Returns:
-        A sampling child job derived from the estimation parent job with qCxT function.
+        An estimation job that uses the parent job's operator and shot count.
 
     """
     child_transpile_result = deepcopy(transpile_result) if transpile_result else None
@@ -113,8 +113,9 @@ class QcxtStep(Step):
             "QcxtStep was initialized",
             extra={
                 "mitigator_address": mitigator_address,
-                "basis_gates": basis_gates,
                 "grpc_options": grpc_options,
+                "basis_gates": basis_gates,
+                "enable_qcxt": enable_qcxt,
             },
         )
 
@@ -140,11 +141,16 @@ class QcxtStep(Step):
                 device information or job parameters are missing.
 
         """
+        qcxt_requested = job.mitigation_info.get("qcxt") is True
+
         if not self._enable_qcxt:
-            if job.mitigation_info.get("qcxt", False) is True:
+            if qcxt_requested:
                 message = "qcxt is set, but qCxT is disabled."
                 raise ValueError(message)
             return True, "qCxT is disabled, skipping pre_process."
+
+        if not qcxt_requested:
+            return True, "qCxT is not requested for this job, skipping pre_process."
 
         if gctx.device is None:  # pragma: no cover
             message = "gctx.device is None."
@@ -163,9 +169,6 @@ class QcxtStep(Step):
 
         if job.job_type != "estimation":
             return True, "job_type is not 'estimation', skipping pre_process."
-
-        if job.mitigation_info.get("qcxt", False) is False:
-            return True, "qCxT is not requested for this job, skipping pre_process."
 
         if QCXT_CHILD_INDEX_KEY in jctx:
             return True, "qCxT child skips pre_process body."

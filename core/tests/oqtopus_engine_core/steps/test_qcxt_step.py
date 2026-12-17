@@ -262,7 +262,17 @@ async def test_pre_process_skips_non_estimation_job(step: QcxtStep) -> None:
     assert QCXT_JOIN_INFO_KEY not in jctx
 
 
-@pytest.mark.parametrize("mitigation_info", [{}, {"qcxt": False}])
+@pytest.mark.parametrize(
+    "mitigation_info",
+    [
+        {},
+        {"qcxt": False},
+        {"qcxt": None},
+        {"qcxt": 0},
+        {"qcxt": 1},
+        {"qcxt": "false"},
+    ],
+)
 @pytest.mark.asyncio
 async def test_pre_process_skips_when_qcxt_not_designated(
     step: QcxtStep, mitigation_info: dict
@@ -270,8 +280,9 @@ async def test_pre_process_skips_when_qcxt_not_designated(
     jctx = JobContext(initial={})
     job = _make_qcxt_job("job-8")
     job.mitigation_info = mitigation_info
+    job.operator = None
 
-    result = await step.pre_process(_make_gctx(), jctx, job)
+    result = await step.pre_process(GlobalContext(config={}), jctx, job)
 
     assert result.directive == PipelineDirective.NONE
     step._stub.ReqQcxtPreProcess.assert_not_awaited()
