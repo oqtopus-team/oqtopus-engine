@@ -30,36 +30,6 @@ logger = logging.getLogger(__name__)
 tracer = trace.get_tracer(__name__)
 
 
-def _mark_job_and_descendants_failed(job: Job) -> None:
-    """Mark `job` and any non-terminal descendant (via `job.children`) failed.
-
-    This is a framework-level concern, not a step's: an exception can
-    originate outside any step (`_handle_split`/`_handle_join`/
-    `Buffer.put()`), and once caught here, `job`'s own local processing is
-    guaranteed to never run again (every catch site below returns right
-    after handling it — see the "handle_exception is called" comment at
-    each site), so this is the only place that can still give it a
-    terminal status. Never overwriting an existing terminal status
-    protects e.g. a child already marked succeeded by its own step at a
-    join point. It also cascades to non-terminal descendants that
-    `DeviceGatewayStep` already marked "running" locally but that never
-    reach their own split/join step because `job`'s own pipeline fails
-    first (e.g. `MpAutoCombiningStep.post_process` raising before it can
-    return SPLIT_WITHOUT_JOIN, leaving the combined job's children
-    stranded). A job_id visited-set guards against cycles, though
-    parent/child links are one-directional by convention.
-    """
-    visited: set[str] = set()
-    stack = [job]
-    while stack:
-        current = stack.pop()
-        if current.job_id in visited:
-            continue
-        visited.add(current.job_id)
-        mark_job_terminal(current, "failed")
-        stack.extend(current.children)
-
-
 class StepPhase(StrEnum):
     """Execution phase of a pipeline step."""
 
@@ -632,24 +602,7 @@ class PipelineExecutor:
                     "pipeline_name": pipeline_name,
                 },
             )
-
-            # If this job is a child of a split parent, cancel the pending-children
-            # counter so that the parent is not resumed by a later join.
-            if job.parent is not None:
-                await self._cancel_pending_children_for_parent(job)
-
-            # `job` is never processed again after this point.
-            _mark_job_and_descendants_failed(job)
-
-            if self._exception_handler:
-                await self._exception_handler.handle_exception(e, gctx, jctx, job)
-
-            # Record failure on the root job's observability state.
-            # _safe_call swallows the exception so `asyncio.gather` in
-            # `_handle_split` returns normally; without this flag the
-            # split-path finalize would tag the root span as "success".
-            self._mark_root_observability_failed(jctx)
-            self._finalize_job_observability(jctx, status="failure")
+            await self._handle_failure(e, gctx, jctx, job)
             return None
         else:
             return result
@@ -679,26 +632,7 @@ class PipelineExecutor:
                     "pipeline_name": jctx.get("pipeline_name"),
                 },
             )
-
-            # If _handle_split registered a pending-children counter for
-            # `job` itself before failing, nobody will ever complete that
-            # join now — drop it instead of leaking it forever.
-            async with self._pending_children_lock:
-                self._pending_children.pop(job.job_id, None)
-
-            # If this job is a child of a split parent, cancel the pending-children
-            # counter so that the parent is not resumed by a later join.
-            if job.parent is not None:
-                await self._cancel_pending_children_for_parent(job)
-
-            # `job` is never processed again after this point.
-            _mark_job_and_descendants_failed(job)
-
-            if self._exception_handler:
-                await self._exception_handler.handle_exception(e, gctx, jctx, job)
-
-            self._mark_root_observability_failed(jctx)
-            self._finalize_job_observability(jctx, status="failure")
+            await self._handle_failure(e, gctx, jctx, job)
 
     async def _safe_handle_join(  # noqa: PLR0913, PLR0917
         self,
@@ -722,20 +656,7 @@ class PipelineExecutor:
                     "pipeline_name": jctx.get("pipeline_name"),
                 },
             )
-
-            # If this job is a child of a split parent, cancel the pending-children
-            # counter so that the parent is not resumed by a later join.
-            if job.parent is not None:
-                await self._cancel_pending_children_for_parent(job)
-
-            # `job` is never processed again after this point.
-            _mark_job_and_descendants_failed(job)
-
-            if self._exception_handler:
-                await self._exception_handler.handle_exception(e, gctx, jctx, job)
-
-            self._mark_root_observability_failed(jctx)
-            self._finalize_job_observability(jctx, status="failure")
+            await self._handle_failure(e, gctx, jctx, job)
 
     async def _safe_buffer_put(
         self, buffer: Buffer, gctx: GlobalContext, jctx: JobContext, job: Job
@@ -751,18 +672,7 @@ class PipelineExecutor:
                     "pipeline_name": jctx.get("pipeline_name"),
                 },
             )
-
-            if job.parent is not None:
-                await self._cancel_pending_children_for_parent(job)
-
-            # `job` is never processed again after this point.
-            _mark_job_and_descendants_failed(job)
-
-            if self._exception_handler:
-                await self._exception_handler.handle_exception(e, gctx, jctx, job)
-
-            self._mark_root_observability_failed(jctx)
-            self._finalize_job_observability(jctx, status="failure")
+            await self._handle_failure(e, gctx, jctx, job)
 
     @staticmethod
     def _finalize_job_observability(jctx: JobContext, status: str) -> None:
@@ -1065,8 +975,8 @@ class PipelineExecutor:
         - If last → call join_jobs() on the step, then resume the parent.
 
         Raises:
-            RuntimeError: If the job does not have a parent or if the parent is not
-            being tracked for pending children.
+            RuntimeError: If the job has no parent, or the parent's counter
+                is missing and the parent has neither failed nor been cancelled.
 
         """
         # ------------------------------------------------------------
@@ -1087,24 +997,12 @@ class PipelineExecutor:
 
         parent_id = parent_job.job_id
 
-        if parent_id not in self._pending_children:
-            message = "join requested but parent has no pending-children counter"
-            logger.error(
-                message,
-                extra={
-                    "step": step.__class__.__name__,
-                    "phase": step_phase.value,
-                    "job_id": job.job_id,
-                    "parent_job_id": parent_id,
-                },
-            )
-            raise RuntimeError(message)
-
-        # ------------------------------------------------------------
-        # 2. Decrement pending counter (race-safe)
-        # ------------------------------------------------------------
+        # 2. Check and decrement the counter under the same lock as failure cleanup.
         async with self._pending_children_lock:
             if parent_id not in self._pending_children:
+                if parent_job.status in {"failed", "cancelled"}:
+                    # A sibling finished after the parent stopped waiting.
+                    return
                 message = "join requested but parent has no pending-children counter"
                 logger.error(
                     message,
@@ -1249,30 +1147,38 @@ class PipelineExecutor:
                     job=parent_job,
                 )
 
-    async def _cancel_pending_children_for_parent(self, child_job: Job) -> None:
-        """Best-effort cleanup for pending-children state when a child fails.
-
-        If a child job raises an exception before reaching the join step,
-        we cancel the pending-children counter for its parent. This prevents
-        the parent from being resumed by a later join and avoids leaving a
-        stale counter in the executor.
-        """
-        parent = child_job.parent
-        if parent is None:  # root job or no-parent job: nothing to clean
-            return
-
-        parent_job_id = parent.job_id
-
+    async def _handle_failure(
+        self, error: Exception, gctx: GlobalContext, jctx: JobContext, job: Job
+    ) -> None:
+        """Close failed branches before reporting the original exception."""
         async with self._pending_children_lock:
-            if parent_job_id in self._pending_children:
-                logger.info(
-                    "cancelling pending children due to child failure",
-                    extra={
-                        "parent_job_id": parent_job_id,
-                        "child_job_id": child_job.job_id,
-                    },
-                )
-                del self._pending_children[parent_job_id]
+            # A combined job can strand its constituent jobs before splitting.
+            # Each of them may have its own real parent in another split.
+            affected: dict[str, Job] = {}
+            stack = [job]
+            while stack:
+                current = stack.pop()
+                if current.job_id in affected:
+                    continue
+                affected[current.job_id] = current
+                stack.extend(current.children)
+
+            # Walk up only. Siblings can still finish their own work and joins.
+            # A failed join may have already removed the immediate counter.
+            for descendant in list(affected.values()):
+                parent = descendant.parent
+                while parent is not None and parent.job_id not in affected:
+                    affected[parent.job_id] = parent
+                    parent = parent.parent
+
+            for failed_job in affected.values():
+                mark_job_terminal(failed_job, "failed")
+                self._pending_children.pop(failed_job.job_id, None)
+
+        self._mark_root_observability_failed(jctx)
+        if self._exception_handler:
+            await self._exception_handler.handle_exception(error, gctx, jctx, job)
+        self._finalize_job_observability(jctx, status="failure")
 
     async def _cascade_cleanup(self, job: Job) -> None:
         """Cascade cleanup for non-joined child jobs.

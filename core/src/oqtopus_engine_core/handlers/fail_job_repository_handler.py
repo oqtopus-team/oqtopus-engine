@@ -50,6 +50,10 @@ class FailJobRepositoryHandler(PipelineExceptionHandler):
             else str(ex)
         )
         for job in jobs:
+            # The executor marks failed ancestors before we publish their status.
+            # A late child failure must preserve a successful or cancelled job.
+            if job.status in {"succeeded", "cancelled"}:
+                continue
             try:
                 job.status = "failed"
                 job.message = message

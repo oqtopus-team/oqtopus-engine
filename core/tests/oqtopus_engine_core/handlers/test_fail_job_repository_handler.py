@@ -339,3 +339,20 @@ async def test_fail_handler_patch_is_sent_without_key_when_upload_fails():
 
     # A failed upload does not block the chain, and its key is never added.
     assert patched == [("running", None), ("failed", [])]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["cancelled", "succeeded"])
+async def test_child_failure_preserves_terminal_repository_job(status: str) -> None:
+    parent = _job("parent")
+    parent.status = status
+    child = _job("child", repository_job_id=parent.job_id)
+    child.parent = parent
+    gctx = _gctx()
+
+    await FailJobRepositoryHandler().handle_exception(
+        RuntimeError("late failure"), gctx, JobContext(), child
+    )
+
+    assert parent.status == status
+    gctx.job_repository.update_job_status_ordered.assert_not_awaited()
