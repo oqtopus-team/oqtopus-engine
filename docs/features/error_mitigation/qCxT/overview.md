@@ -1,28 +1,29 @@
 # qCxT: Quantum Circuit Cutting with Transpilation
 
-qCxT is a gate-cutting error mitigation technique that reduces the effect of
-device noise by decomposing selected CX gates into Pauli operator terms. Each
-decomposition term defines a subcircuit, and qCxT executes these subcircuits
-separately on the device. The results are then aggregated using the
-decomposition coefficients to recover an estimate with improved accuracy.
+qCxT (pronounced "cute") aims to reduce the effect of noisy CX gates on
+an estimation job. It simulates candidate cuts, runs the selected circuits
+on the device, and combines their measured expectation values.
 
 ## 1. Configuration and Pipeline Placement
 
-A job enables qCxT by setting `mitigation_info.qcxt` to `True`. Jobs without
-qCxT enabled pass through unchanged.
+To request qCxT, include this field in an `estimation` job:
 
-Whether qCxT is run is decided only by whether the user has enabled it with
-`mitigation_info.qcxt`. It does not depend on the transpiler setting: qCxT runs
-when the user enables it, even if no transpiler is specified, and is not run
-when the user does not enable it.
+```json
+{
+  "mitigation_info": { "qcxt": true }
+}
+```
 
-`QcxtStep` performs circuit decomposition during pre-process, before the job
-reaches the device. It splits an estimation job into child jobs, each
-representing a subcircuit obtained by replacing selected CX gates with
-Pauli operator terms. During post-process, `QcxtStep` joins child results back
-to form the parent estimation result.
+Only the Boolean value `true` requests qCxT. The Engine must also have
+`ENABLE_QCXT=true` (the default in the supplied configurations). If the
+Engine disables qCxT, an explicit request fails. Sampling jobs do not
+use this step.
 
-qCxT is currently limited to `estimation` job type only. Sampling jobs are not supported.
+`QcxtStep` runs after transpilation and before `EstimatorStep`. It can also
+use the submitted circuit directly when no transpiler is specified.
+A request starts the evaluation of candidate cuts. If no cut qualifies,
+estimation continues with the original circuit. See [Section 8](#8-mitigation-details)
+to check the result and [Section 9](#9-validation-and-limits) for failure conditions.
 
 ## 2. Gate-Cutting Concept
 
@@ -41,10 +42,8 @@ each term, qCxT creates subcircuits. For $k$ selected cuts, the method
 generates $4^k$ subcircuits (one per combination of decomposition terms), each
 with a corresponding decomposition coefficient.
 
-By executing each subcircuit on the device and aggregating their results
-with the decomposition coefficients, qCxT recovers an estimate of the original
-CX gate's effect while potentially avoiding the higher error rates
-associated with the gate itself.
+Each term is executed separately, and its expectation value is weighted by the
+corresponding decomposition coefficient.
 
 The weighted sum is not an identity for expectation values in general, because
 the cross terms between different Pauli terms are dropped. qCxT therefore
@@ -59,40 +58,25 @@ to optimize this tradeoff.
 
 ### 3.1 Cut Selection Strategy
 
-The cut selector uses a mixed-integer programming (MIP) formulation to choose
-which CX gates to cut based on:
+The selector assigns qubits to two partitions. Every CX crossing the
+partition boundary must be cut. The solver minimizes the total cut cost,
+which increases with CX fidelity, subject to the cut budget and partition
+balance. The default `min_partition_ratio=0` disables the balance requirement.
 
-- **Gate fidelity**: CX gates with lower fidelity (higher error rates) are
-  priority candidates for cutting.
-- **Circuit structure**: The selection works on the graph of the circuit
-  (qubits as nodes, CX gates as edges), annotated with the device's qubit
-  and CX gate fidelity data.
-- **Partition balance**: A constraint requires each side of the partition to
-  hold at least `min_partition_ratio` of the total qubit fidelity. The default
-  `0.0` disables it.
-- **Maximum cut count**: An upper limit on the number of cuts controls the
-  exponential growth of subcircuits.
-- **Fidelity threshold**: CX gates below a specified fidelity threshold are
-  forced to be cut.
-
-If the MIP solver fails, the method falls back to selecting the lowest-fidelity
-CX gates up to the maximum cut limit.
+CX gates below `fidelity_threshold` are mandatory candidates up to
+`max_cuts`, starting with the lowest fidelities. The simulator can still
+reject the proposed cuts.
 
 ### 3.2 Device Data and Fidelities
 
-The `DeviceData` class holds:
+The Mitigator reads these values from `device_info`. Each must be in
+the range 0 to 1, inclusive.
 
-| Attribute | Purpose |
+| Device field | Use |
 | --- | --- |
-| `one_qubit_fidelities` | Per-qubit single-qubit gate fidelity (used in cut selection and noisy simulation). |
-| `two_qubit_fidelities` | Per-pair CX gate fidelity (used in cut selection and noisy simulation). |
-| `readout_errors` | Per-qubit measurement error rates (used in noisy simulation for error reduction judgment). |
-
-The cut selector uses `one_qubit_fidelities` and `two_qubit_fidelities` to
-annotate the circuit graph and formulate the MIP problem. The simulator also
-uses them as the gate noise of its noisy simulations. The
-`readout_errors` are used only by the simulator to evaluate the error
-reduction judgment by running noisy simulations that include measurement noise.
+| `qubits[].fidelity` | Partition balance and single-qubit gate noise |
+| `qubits[].meas_error.readout_assignment_error` | Readout noise |
+| `couplings[].fidelity` | Cut selection and CX noise for the directed control-target pair |
 
 ## 4. Split/Join Pipeline
 
@@ -101,15 +85,15 @@ flowchart LR
     Parent["Parent estimation job<br/>(original circuit)"]
     PreProc["QcxtStep.pre_process"]
     Parent -->|mitigation_info.qcxt=true| PreProc
-    PreProc -->|MIP solver| CutSel["Cut selection"]
-    CutSel --> GenSub["Generate subcircuits"]
-    GenSub --> Decide{"Error reduction?<br/>(simulate)"}
-    Decide -->|Yes| Split["SPLIT_FOR_JOIN"]
-    Decide -->|No| NoSplit["Keep original<br/>circuit"]
-    Split -->|create child jobs| Children["Child jobs<br/>(subcircuits)"]
-    NoSplit --> Single["Single child job<br/>(original circuit)"]
-    Children --> Device["Execute on device"]
-    Single --> Device
+    PreProc --> CutSel{"Eligible circuit and cuts selected?"}
+    CutSel -->|Yes| GenSub["Generate subcircuits"]
+    GenSub --> Decide{"Ideal value preserved and simulated error reduced?"}
+    Decide -->|Yes| Children["One estimation child per subcircuit"]
+    CutSel -->|No| Single["One estimation child with original circuit"]
+    Decide -->|No| Single
+    Children --> Estimator["Estimator creates sampling jobs"]
+    Single --> Estimator
+    Estimator --> Device["Execute on device and aggregate per child"]
     Device --> PostProc["QcxtStep.post_process"]
     PostProc --> Join["JOIN"]
     Join --> Aggregate["QcxtStep.join_jobs<br/>(aggregate results)"]
@@ -143,23 +127,21 @@ groups:
 
 $$\text{Total device jobs} = 4^k \times g$$
 
-This overhead must be weighed against the potential error reduction from avoiding
-low-fidelity CX gates.
+Each sampling job uses the full `shots` count from the parent. With the
+default limit of three cuts, one measurement group can require up to
+64 device executions. For example, three applied cuts and two groups at
+1,000 shots each require 128,000 shots. qCxT disables automatic
+multi-programming (MP Auto) for its children.
 
 ### 4.2 Pre-process Phase
 
-`QcxtStep.pre_process` performs:
+`QcxtStep.pre_process` sends the circuit and observable to the Mitigator.
 
-1. **Parse the program**: Load the OpenQASM 3 circuit using `qiskit.qasm3.loads()`.
-   If no transpiler is specified, the circuit's classical register declarations
-   (e.g., `[0]`, `[1]`, ...) are interpreted as dollar-prefixed identifiers
-   (e.g., `$0`, `$1`, ...) following the same convention as the device gateway.
-   This allows classical bit addressing to be consistent across the pipeline.
-2. **Build circuit graph**: Represent the qubits used by the circuit and the
-   observable as nodes and the CX gates of the circuit as edges, annotated
-   with device fidelity values.
-3. **Solve MIP problem**: Select CX gates to cut based on fidelity and partition
-   balance using a mixed-integer linear programming (MILP) formulation.
+1. Load the OpenQASM 3 program and map the observable to physical qubits
+   using the transpiler's mapping when available. Without transpilation,
+   use the circuit's qubit indices directly.
+2. Check the circuit, device data, and qubit limit (Section 9).
+3. Select candidate CX gates using the following optimization problem.
 
    **MIP Formulation**: The circuit is represented as a directed multigraph
    $G = (V, E)$ where the nodes $V$ represent qubits and the edges $E$
@@ -171,7 +153,7 @@ low-fidelity CX gates.
    $$
    \begin{aligned}
    \text{minimize} \quad
-   & \sum_{e \in E} \frac{f_e}{1 - f_e} z_e \\
+   & \sum_{e \in E} \frac{f_e}{\max(1 - f_e, 10^{-9})} z_e \\
    \text{subject to} \quad
    & z_e \geq |x_i - x_j|, \quad \forall e = (i, j) \in E,
      && \text{(cut indicator)} \\
@@ -187,52 +169,20 @@ low-fidelity CX gates.
    where $F = \sum_{i \in V} f_i$ is the total qubit fidelity,
    $r_{\min} = \text{min\_partition\_ratio}$, and $K_{\max} = \text{max\_cuts}$.
 
-   **Algorithm**: The CutSelector formulates this optimization problem:
-   - Assign qubits to two partitions (partition 0 and 1) via binary variables $x_i$.
-   - Decide whether each CX gate $e$ crosses the partition boundary (cut = 1) or
-     stays within (cut = 0) via binary variables $z_e$.
-   - Enforce constraints: (a) Cut indicator: edge $e = (i,j)$ is cut if
-     $x_i \neq x_j$ (partition boundary crossing); (b) Cut count: at most
-     `max_cuts` edges; (c) Balance: each partition holds fidelity between
-     `min_partition_ratio` and `1 - min_partition_ratio` times the total;
-     (d) CX gates below
-     `fidelity_threshold` are forced to cut by pinning $z_e = 1$.
-   - Minimize objective: each cut costs $f_e / (1 - f_e)$, so the solver cuts as
-     few CX gates as the constraints allow and prefers low-fidelity edges (high
-     error rate).
-   - If the MILP solver fails (e.g., no feasible solution), fall back to a
-     greedy heuristic: select the `max_cuts` lowest-fidelity CX gates.
+   The solver fixes $z_e = 1$ for the gates selected by the fidelity
+   threshold rule in Section 3.1.
 
-4. **Generate subcircuits**: For each combination of Pauli decompositions
-   on the selected CX gates, create a subcircuit where the CX gates are
-   replaced by the corresponding Pauli operator terms (translated to the
-   target basis), and compute the decomposition coefficient for each.
-5. **Decide to cut**: Evaluate the job's observable by simulation. Apply the
-   cuts only if the noiseless value is the same with and without the cuts, and
-   the noisy gate-cut value is closer to the ideal value than the noisy
-   standard (non-cut) value.
-6. **Create child jobs**: If cuts are beneficial, split the parent job into
-   child jobs (one per subcircuit). Otherwise, split it into a single child
-   job that holds the original circuit with coefficient 1.
-
-The pre-process also keeps the original circuit, without selecting cuts, when
-either of the following holds:
-
-- The circuit contains an instruction other than a basis gate (`basis_gates`)
-  or a barrier, a gate with an unbound parameter, or a mid-circuit `measure`
-  or `reset`.
-- The circuit contains a non-Clifford gate and uses more than
-  `max_non_clifford_qubits` qubits.
-
-If `max_cuts=0` or no cuts are selected, the parent job is likewise split into
-a single child job that holds the original circuit.
+4. Replace each selected CX with the Pauli terms from Section 2,
+   translating the single-qubit operations to the target basis.
+5. Evaluate the two simulation checks in Section 5.2. If both pass, create
+   one estimation child per subcircuit. Otherwise, create one child with
+   the original circuit and coefficient 1.
 
 ### 4.3 Device Execution
 
-Each child job is executed on the device as a normal
-estimation job. The device returns expectation values and standard deviations
-for the requested Pauli operators, computed from the measurement results of
-the subcircuit.
+The device executes the sampling jobs and returns measurement counts.
+The Estimator combines the measurement groups for each child to obtain
+its expectation value and an upper bound on its standard deviation.
 
 ### 4.4 Post-process and Join Phases
 
@@ -253,82 +203,52 @@ the subcircuit.
 
 ### 5.1 Cut Selector
 
-The `CutSelector` class analyzes the circuit topology and device fidelities to
-choose which CX gates to cut:
-
-- Converts the QuantumCircuit to a directed multigraph (nodes = qubits,
-  edges = CX gates).
-- Formulates a MIP problem with binary variables for node partition assignment
-  and cut selection.
-- Enforces constraints on the cut count limit and partition balance.
-- Solves using SciPy's `milp` solver; falls back to low-fidelity heuristic if
-  the solver fails.
+`CutSelector` builds a directed multigraph with NetworkX, then solves the
+problem in Section 4.2 with SciPy's `milp`. If the solver returns an
+unsuccessful status, the selector proposes up to `max_cuts` CX gates
+with the lowest fidelities, regardless of the threshold. These candidates
+must pass the same simulation checks.
 
 ### 5.2 Simulator
 
-The `Simulator` class evaluates the job's observable on the original circuit
-and the subcircuits to judge whether cutting reduces error. It uses the Stim
-simulator, and the Qiskit Aer statevector simulator for non-Clifford circuits:
+The Mitigator compares the original circuit with the weighted sum of the
+subcircuits for the requested observable. It applies a cut only if both
+checks pass.
 
-- Converts Qiskit circuits to Stim format for fast noiseless and noisy
-  simulation.
-- Applies device noise models (single-qubit gate, CX gate, and readout
-  errors).
-- Calculates noiseless expectation values exactly, and noisy expectation
-  values by sampling measurement outcomes.
-- Compares ideal, standard, and gate-cut expectation values to decide whether
-  to apply cuts.
+1. **Preserve the ideal value.** The noiseless expectation values must
+   differ by at most $10^{-9}$ times the sum of the absolute values of
+   the observable coefficients.
+2. **Reduce simulated error.** Stim samples both alternatives with
+   single-qubit gate, CX gate, and readout noise. The absolute difference
+   from the noiseless reference must be strictly smaller after cutting.
+   A tie keeps the original circuit.
 
-The cuts are rejected if the noiseless expectation value of the gate-cut
-circuits differs from that of the original circuit, with a relative tolerance
-of $10^{-9}$ of the sum of the absolute observable coefficients. Otherwise,
-the comparison is based on:
+| Circuit | Noiseless check | Noisy comparison |
+| --- | --- | --- |
+| Clifford only | Stim | Stim |
+| Non-Clifford, at or below the limit | Qiskit Aer statevector, including all gates | Stim, omitting non-Clifford gates |
+| Non-Clifford, above the limit | Skipped | Skipped. Keep the original circuit. |
 
-$$
-\text{Apply cut if } |\langle O \rangle_{\text{ideal}} - \langle O \rangle_{\text{cut}}|
-                      < |\langle O \rangle_{\text{ideal}} - \langle O \rangle_{\text{std}}|
-$$
+The default limit is **12 qubits**. Set `MAX_NON_CLIFFORD_QUBITS` on the
+Mitigator to change it. Count distinct qubits used by gates or by the
+mapped observable, including qubits used only by the observable. Idle
+register entries, barriers, and final measurements do not increase the
+count. The limit does not apply to Clifford-only circuits.
 
-This ensures cuts are applied only if they improve (reduce error in) the
-expectation value estimate.
-
-**Non-Clifford Gate Handling**: Stim cannot simulate non-Clifford gates (e.g.,
-arbitrary-angle rotations that are not representable in the Clifford group).
-For a circuit that contains a non-Clifford gate, the handling depends on the
-number of qubits used by the circuit and the observable:
-
-- If the number exceeds `max_non_clifford_qubits`, qCxT is skipped and the
-  original circuit is kept.
-- Otherwise, the noiseless expectation values with and without the cuts are
-  calculated with the Qiskit Aer statevector simulator, which simulates the
-  non-Clifford gates. The noisy comparison still uses Stim, which drops the
-  non-Clifford gates during circuit conversion without raising an error. The
-  ideal value of that comparison drops them as well.
-
-Because the noisy comparison ignores non-Clifford gates, the error reduction
-judgment may not accurately reflect real device behavior for circuits with
-significant non-Clifford content.
+For non-Clifford circuits, the noisy comparison also omits non-Clifford
+gates from its noiseless reference. This approximation can change the
+predicted benefit. Sampling can also change the decision across runs of
+the same job. Simulation guides cut selection and cannot guarantee an
+improvement on the device. The final estimate comes from device measurements.
 
 ## 6. Implementation Ownership and External Dependencies
 
-The qCxT implementation depends on external libraries. The Mitigator service
-declares these dependencies in
-[mitigator/pyproject.toml](../../../../mitigator/pyproject.toml).
-
-| Package | Responsibility in qCxT |
-| --- | --- |
-| Qiskit | Provides OpenQASM 3 loading, QuantumCircuit manipulation, and basis translation. |
-| Qiskit Aer | Provides statevector simulation for the noiseless expectation values of non-Clifford circuits. |
-| qiskit-qasm3-import | Provides the importer used by Qiskit's `qasm3.loads()` for the program. |
-| NetworkX | Provides graph representation and manipulation for circuit topology. |
-| SciPy | Provides the mixed-integer linear programming (MILP) solver for cut selection. |
-| NumPy | Represents fidelity matrices and performs numerical operations. |
-| Stim | Provides fast noiseless and noisy simulation for error reduction judgment. |
-
-OQTOPUS owns the job splitting/joining orchestration, pre-process/post-process
-pipeline placement, child job creation, result aggregation, and integration
-with the device topology. The Mitigator service owns the numerical MIP
-formulation, circuit analysis, and error reduction judgment.
+Engine Core manages the job hierarchy and calls the Mitigator for cut selection,
+simulation, and weighted aggregation. The Mitigator uses Qiskit and
+`qiskit-qasm3-import` for circuit handling, NetworkX and SciPy for cut
+selection, Stim and Qiskit Aer for simulation, and NumPy for numerical
+operations. See [mitigator/pyproject.toml](../../../../mitigator/pyproject.toml)
+for dependency versions.
 
 ## 7. Result Contracts
 
@@ -336,9 +256,9 @@ formulation, circuit analysis, and error reduction judgment.
 
 | Field | Purpose |
 | --- | --- |
-| `program` | OpenQASM 3 string of the original circuit. |
+| `program` | OpenQASM 3 program after transpilation, or the submitted program if no transpiler is used. |
 | `device_info` | JSON-serialized device topology and fidelity data. |
-| `shots` | Number of measurement shots per subcircuit. |
+| `shots` | Number of shots per measurement group in each subcircuit. |
 | `basis_gates` | Basis gates for the target device. |
 | `operators` | String form of the observable as a list of `(pauli, coefficient)` pairs. |
 | `mapping_list` | Physical qubit of each virtual qubit from the transpile result. |
@@ -349,7 +269,7 @@ formulation, circuit analysis, and error reduction judgment.
 | --- | --- |
 | `sub_programs` | List of OpenQASM 3 strings for subcircuits. |
 | `coefficients` | List of decomposition coefficients (sum = 1). |
-| `virtual_couplings` | JSON-serialized list of selected cuts with control/target qubit, CX fidelity, and `cx_index` (ordinal of the CX gate among the CX gates). |
+| `virtual_couplings` | One JSON string per applied cut (see Section 8). |
 
 ### 7.3 Post-process Request
 
@@ -364,43 +284,65 @@ formulation, circuit analysis, and error reduction judgment.
 | Field | Purpose |
 | --- | --- |
 | `exp_val` | Corrected expectation value: $\sum c_i \langle O \rangle_i$. |
-| `stds` | Propagated standard deviation: $\sum \lvert c_i \rvert \sigma_i$. |
+| `stds` | Upper bound on the standard deviation: $\sum \lvert c_i \rvert \sigma_i$. |
 
 ## 8. Mitigation Details
 
-The parent job's `result.mitigation.details` includes a `qcxt` dictionary with:
+For a successful qCxT request, inspect
+`result.mitigation.details.qcxt.virtual_couplings`. Each entry identifies
+an applied cut by its `control` and `target` qubits, CX `fidelity`, and
+`cx_index` (the zero-based position among CX gates in the input to qCxT).
 
-| Field | Purpose |
-| --- | --- |
-| `virtual_couplings` | List of selected CX gates with `control`, `target`, `fidelity`, and `cx_index`. |
+For example, this `result.mitigation.details` value means that qCxT
+evaluated the request and used the original circuit:
 
-This information allows users to track which gates were cut and assess the
-mitigation strategy applied.
+```json
+{
+  "qcxt": { "virtual_couplings": [] }
+}
+```
+
+The result does not include the reason for keeping the original circuit.
+When qCxT is not requested, the step adds no `qcxt` entry.
 
 ## 9. Validation and Limits
 
-- The QASM program must parse successfully. A circuit without a CX gate is
-  not cut and the original circuit is kept.
-- The device topology and fidelity data must be valid and cover all qubits and
-  CX pairs used by the circuit and the observable. Otherwise, qCxT is skipped
-  and the original circuit is kept.
-- The circuit must consist of basis gates (`basis_gates`) with bound
-  parameters, barriers, and final measurements. Mid-circuit `measure` and
-  `reset` are not supported. Otherwise, qCxT is skipped.
-- A circuit that contains a non-Clifford gate is cut only if it uses at most
-  `max_non_clifford_qubits` qubits.
-- Pauli operators must be valid (containing only `I`, `X`, `Y`, `Z`).
-- Estimation expectation value results are required from all child jobs for
-  join to succeed.
+| Condition | Outcome |
+| --- | --- |
+| `mitigation_info.qcxt` is absent or is not Boolean `true` | Skip `QcxtStep` entirely. |
+| No CX gate, `max_cuts=0`, or no candidate selected | Keep the original circuit. |
+| The parsed circuit contains a gate outside `basis_gates`, an unbound gate parameter, a mid-circuit measurement, or a reset | Keep the original circuit. Barriers and final measurements are allowed. |
+| Device data parses, but required qubit fidelities, readout errors, or directed CX fidelities are missing or invalid | Keep the original circuit. |
+| A non-Clifford circuit exceeds the qubit limit (13 or more at the default setting) | Keep the original circuit. See Section 5.2 for how qubits are counted. |
+| Either simulation check fails to meet its acceptance criterion | Keep the original circuit. |
+| qCxT is requested while disabled on the Engine | Fail the job. |
+| The device, device information, program, or observable is missing, or the device JSON or QASM cannot be parsed | Fail the job. |
+| A Pauli term is malformed or the observable cannot be mapped to the circuit | Fail the job. Use indexed terms such as `X 0 Z 1`. Only `I` may omit its index. |
+| A child job fails or a required estimation result is missing at join | Fail the parent job. |
+
+Keeping the original circuit continues estimation with one child and
+coefficient 1. The usual Estimator and device requirements still apply.
+Parsing and observable mapping happen before cut selection, so errors at
+those stages can fail even a circuit without CX gates.
 
 ## 10. Configuration Parameters
 
-| Parameter | Type | Default | Purpose |
+The supplied [Engine Core](../../../../core/config/config.yaml) and
+[SSE Engine](../../../../core/config/sse_engine_config.yaml) configurations
+set `di_container.registry.qcxt_step.enable_qcxt` to `true` by default.
+Set `ENABLE_QCXT=false` to disable qCxT on the Engine. The same step's
+`basis_gates` list defines the supported gate set.
+
+Configure selection and simulation under `qcxt` in
+[mitigator/config/config.yaml](../../../../mitigator/config/config.yaml)
+or set the corresponding environment variables on the Mitigator.
+
+| Setting | Environment variable | Default | Effect |
 | --- | --- | --- | --- |
-| `max_cuts` | int | 3 | Maximum number of CX gates to cut. |
-| `fidelity_threshold` | float | 0.96 | Minimum CX fidelity; below this, cuts are forced. |
-| `min_partition_ratio` | float | 0.0 | Minimum ratio of total node fidelity for each partition; must be ≤ 0.5. |
-| `max_non_clifford_qubits` | int | 12 | Maximum number of qubits of a non-Clifford circuit to cut. |
+| `max_cuts` | `MAX_CUTS` | 3 | Maximum number of CX gates to cut. Set to 0 to keep the original circuit. |
+| `fidelity_threshold` | `FIDELITY_THRESHOLD` | 0.96 | Prioritize CX gates strictly below this fidelity, subject to `max_cuts`. |
+| `min_partition_ratio` | `MIN_PARTITION_RATIO` | 0.0 | Minimum fraction of total qubit fidelity in each partition (0 to 0.5). |
+| `max_non_clifford_qubits` | `MAX_NON_CLIFFORD_QUBITS` | 12 | Maximum number of used qubits for a non-Clifford circuit, inclusive. |
 
 ## 11. Interfaces
 
