@@ -2,6 +2,7 @@ import json
 from unittest.mock import patch
 
 import pytest
+from qiskit import qasm3  # type: ignore[import-untyped]
 from qiskit.quantum_info import SparsePauliOp  # type: ignore[import-untyped]
 
 from oqtopus_engine_core.interfaces.mitigator_interface.v1.mitigator_pb2 import (  # type: ignore[attr-defined]
@@ -298,6 +299,48 @@ def test_preprocess_keeps_physical_qubit_notation(qcxt: Qcxt):
         assert "$9" in program
         assert "$11" in program
         assert "measure" in program
+
+
+def test_cut_preserves_observable_qubit_without_mapping_or_measurements(qcxt: Qcxt):
+    program = 'OPENQASM 3.0; include "stdgates.inc"; cx $9, $11;'
+    # Without a layout, the Estimator infers the width from each exported QASM.
+    with patch.object(Simulator, "judge", return_value=True):
+        sub_programs, _, cuts = qcxt._preprocess(
+            program,
+            make_physical_device_info(coupling_fidelity=0.90),
+            1000,
+            BASIS_GATES,
+            '[["Z 11", 1.0]]',
+            [],
+        )
+
+    assert len(cuts) == 1
+    assert len(sub_programs) == 4
+    for sub_program in sub_programs:
+        assert qasm3.loads(sub_program).num_qubits >= 12, sub_program
+
+
+@pytest.mark.parametrize(
+    ("gates", "operators"),
+    [("", '[["I", 1.0]]'), ("x q[0];", '[["Z 0", 1.0]]')],
+    ids=["empty-circuit-with-identity", "single-qubit-gate"],
+)
+def test_preprocess_skips_cut_selection_without_cx(
+    qcxt: Qcxt, gates: str, operators: str
+):
+    program = f'OPENQASM 3.0; include "stdgates.inc"; qubit[2] q;\n{gates}'
+    with patch.object(qcxt, "_select_cuts", return_value=[]) as select_cuts:
+        result = qcxt._preprocess(
+            program,
+            make_device_info(coupling_fidelity=0.90),
+            1000,
+            BASIS_GATES,
+            operators,
+            [],
+        )
+
+    select_cuts.assert_not_called()
+    assert result == ([program], [1.0], [])
 
 
 def test_build_operator_maps_terms_to_circuit_qubits():

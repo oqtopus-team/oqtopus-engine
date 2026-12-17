@@ -210,10 +210,10 @@ class Qcxt(mitigator_pb2_grpc.QcxtService):
     ) -> _PreprocessResult:
         uncut: _PreprocessResult = ([program], [1.0], [])
         cut_input = _load_cut_input(program, operators, mapping_list)
-        if not _has_only_basis_gates(cut_input.bare_circuit, basis_gates):
-            logger.debug(
-                "Cut skipped: the circuit has an instruction that is not a basis gate."
-            )
+        if not cut_input.cx_pairs or not _has_only_basis_gates(
+            cut_input.bare_circuit, basis_gates
+        ):
+            logger.debug("Cut skipped: no CX gates or unsupported instructions.")
             return uncut
 
         device = DeviceData.from_dict(device_info)
