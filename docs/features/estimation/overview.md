@@ -118,6 +118,11 @@ The `transpile_result` reported for an estimation job describes the
 transpilation of the submitted program, produced before the observable is
 split into measurement circuits.
 
+Estimator uses the virtual-to-physical mapping to retain qubits whose gates
+were removed by transpiler optimization. The observable is validated against
+the logical qubit count, and generated measurement circuits address the mapped
+physical qubits even when those qubits do not appear in the transpiled QASM.
+
 When multi-programming (auto-combining, see
 [Configuration](../../usage/config.md)) is enabled, the engine may batch the
 measurement circuits of one estimation job together with circuits from other

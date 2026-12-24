@@ -8,11 +8,11 @@ sampling and estimation result paths.
 
 A job enables local REM by setting `mitigation_info.ro_error_mitigation` to
 `pseudo_inverse`. Jobs without a configured readout-mitigation method pass
-through unchanged.
+through unchanged. Unsupported values fail the job before device execution.
 
-`ReadoutErrorMitigationStep` performs no pre-process operation. It runs during
-post-process, after a device has returned measurement counts. The step handles
-these cases:
+`ReadoutErrorMitigationStep` validates the method during pre-process and runs
+mitigation during post-process, after a device has returned measurement counts.
+The step handles these cases:
 
 - A normal `sampling` job uses the counts path.
 - A `multi_manual` job uses the counts path for its combined sampling result.
@@ -27,8 +27,8 @@ Sampling and estimation consume measurement results differently:
 
 | Result path | Input | Output | Detailed flow |
 | --- | --- | --- | --- |
-| Sampling | Raw counts | Mitigated integer counts | [Sampling REM](./sampling.md) |
-| Estimation | Raw counts and Pauli labels | Corrected expectation values and standard-deviation upper bounds | [Estimation REM](./estimation.md) |
+| Sampling | Raw counts | Mitigated integer counts plus raw counts and quasi-probabilities in `mitigation.details` | [Sampling REM](./sampling.md) |
+| Estimation | Raw counts and Pauli labels | Aggregated estimate plus per-source-Pauli before/after values in `mitigation.details` | [Estimation REM](./estimation.md) |
 
 Core owns orchestration and determines which result contract is required. The
 Mitigator service owns numerical mitigation and exposes separate RPCs:
@@ -37,6 +37,11 @@ Mitigator service owns numerical mitigation and exposes separate RPCs:
 | --- | --- |
 | `ReqMitigation` | Convert raw counts into mitigated integer counts for sampling results. |
 | `ReqExpectationValueMitigation` | Compute corrected Pauli expectation values directly from raw counts. |
+
+Both responses set `mitigation_details_available` when they contain the
+intermediate values required for the public result. This capability flag lets a
+new Core continue processing legacy Mitigator responses during a rolling
+upgrade while omitting unavailable details.
 
 Keeping the RPCs separate prevents optional request fields from changing the
 meaning of an existing operation. It also allows Core to validate that an

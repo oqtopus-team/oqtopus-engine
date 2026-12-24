@@ -22,6 +22,7 @@ pipeline_manager:
       steps:
         - job_repository_update_step
         - tranqu_step
+        - qcxt_step
         - estimator_step
         - ro_error_mitigation_step
         - mp_auto_combining_step
@@ -78,6 +79,13 @@ di_container:
       api_request_timeout_seconds: ${JOB_API_REQUEST_TIMEOUT_SECONDS, 10}
       file_op_timeout_seconds: ${JOB_FILE_OP_TIMEOUT_SECONDS, 60}
       max_file_size: ${MAX_FILE_SIZE, 10485760}
+      # Auth: "api_key" or "oidc" (OAuth2 client-credentials).
+      # Required: set explicitly (the env var only overrides the default shown).
+      auth_mode: ${JOB_REPOSITORY_AUTH_MODE, "api_key"}
+      oidc_token_url: ${OIDC_TOKEN_URL, ""}
+      oidc_client_id: ${OIDC_CLIENT_ID, ""}
+      oidc_client_secret: ${OIDC_CLIENT_SECRET, ""}
+      oidc_scope: ${OIDC_SCOPE, ""}
 
     _device_repository:
       _target_: oqtopus_engine_core.repositories.NullDeviceRepository
@@ -88,6 +96,13 @@ di_container:
       api_key: ${DEVICE_REPOSITORY_API_KEY, ""}
       workers: ${DEVICE_REPOSITORY_WORKERS, 1}
       api_request_timeout_seconds: ${DEVICE_REPOSITORY_API_REQUEST_TIMEOUT_SECONDS, 10}
+      # Auth: "api_key" or "oidc" (OAuth2 client-credentials).
+      # Required: set explicitly (the env var only overrides the default shown).
+      auth_mode: ${DEVICE_REPOSITORY_AUTH_MODE, "api_key"}
+      oidc_token_url: ${OIDC_TOKEN_URL, ""}
+      oidc_client_id: ${OIDC_CLIENT_ID, ""}
+      oidc_client_secret: ${OIDC_CLIENT_SECRET, ""}
+      oidc_scope: ${OIDC_SCOPE, ""}
       max_file_size: ${MAX_FILE_SIZE, 10485760}
 
     # buffer configurations
@@ -124,6 +139,21 @@ di_container:
         transpiler_lib: qiskit
         transpiler_options:
           optimization_level: 1
+
+    qcxt_step:
+      _target_: oqtopus_engine_core.steps.QcxtStep
+      mitigator_address: ${MITIGATOR_ADDRESS, "localhost:51011"}
+      grpc_options: *grpc_options
+      basis_gates:
+        - "cx"
+        - "id"
+        - "rz"
+        - "sx"
+        - "x"
+        - "reset"
+        - "delay"
+        - "measure"
+      enable_qcxt: ${ENABLE_QCXT, true}
 
     estimator_step:
       _target_: oqtopus_engine_core.steps.EstimatorStep
@@ -167,7 +197,10 @@ di_container:
         container_disk_quota: ${SSE_CONTAINER_DISK_QUOTA, 67108864}
         container_memory: ${SSE_CONTAINER_MEMORY, 268435456}
         container_cpu_set: ${SSE_CONTAINER_CPU_SET, "0"}
-        # container_network: ${SSE_CONTAINER_NETWORK, "context_app_net"}
+        # When sse_engine runs in a Docker container, this must be the same
+        # Docker network as sse_engine. Comment out this setting only when
+        # sse_engine runs outside Docker (for example, as a host process).
+        container_network: ${SSE_CONTAINER_NETWORK, "context_app_net"}
         container_extra_hosts:
           sse_engine: ${SSE_ENGINE_IP, "host-gateway"}
         timeout: ${SSE_TIMEOUT, 600}

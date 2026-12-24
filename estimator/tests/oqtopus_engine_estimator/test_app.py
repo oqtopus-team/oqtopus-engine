@@ -112,7 +112,107 @@ def test_preprocess(estimator):
         qasms[1]
         == 'OPENQASM 3.0;\ninclude "stdgates.inc";\nbit[2] __c_ZY;\nqubit[2] q;\nh q[0];\ncx q[0], q[1];\nsx q[0];\nrz(pi/2) q[0];\n__c_ZY[0] = measure q[0];\n__c_ZY[1] = measure q[1];\n'
     )
-    assert op == '[[["XX"], ["ZY"]], [[1.5], [1.2]]]'
+    assert op == (
+        '[[["XX"], ["ZY"]], [[1.5], [1.2]], '
+        '[["X 0 X 1"], ["Y 0 Z 1"]]]'
+    )
+
+
+def test_preprocess_preserves_source_paulis_across_mapping(estimator):
+    qasm_code = (
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[3] q;\n'
+        "h q[0];\ncx q[0], q[1];\n"
+    )
+    operators = '[["X 0 X 1", 1.5], ["Y 1 Z 2", 1.2]]'
+    basis_gates = ["cx", "id", "rz", "sx", "x", "reset", "delay", "measure"]
+
+    _, grouped_operators_json = estimator._preprocess(
+        qasm_code,
+        operators,
+        basis_gates,
+        [2, 0, 1],
+    )
+
+    grouped_operators = json.loads(grouped_operators_json)
+    assert grouped_operators[0] == [["ZY"], ["XX"]]
+    assert grouped_operators[2] == [["Y 1 Z 2"], ["X 0 X 1"]]
+
+
+@pytest.mark.parametrize(
+    ("qasm_code", "mapping_list", "operator", "expected_qubit"),
+    [
+        ('OPENQASM 3.0; include "stdgates.inc";', [7], "Z 0", 7),
+        ('OPENQASM 3.0; include "stdgates.inc";', [63], "Z 0", 63),
+        ('OPENQASM 3.0; include "stdgates.inc"; x $0;', [0, 7], "Z 1", 7),
+        ('OPENQASM 3.0; include "stdgates.inc"; x $0;', [7, 0], "Z 0", 7),
+    ],
+)
+def test_preprocess_preserves_optimized_away_qubits(
+    estimator, qasm_code, mapping_list, operator, expected_qubit
+):
+    qasms, grouped_operators = estimator._preprocess(
+        qasm_code,
+        str([(operator, 1.0)]),
+        ["cx", "id", "rz", "sx", "x", "reset", "delay", "measure"],
+        mapping_list,
+    )
+
+    circuit = qasm3.loads(qasms[0])
+    measured_qubits = [
+        circuit.find_bit(instruction.qubits[0]).index
+        for instruction in circuit.data
+        if instruction.operation.name == "measure"
+    ]
+    assert measured_qubits == [expected_qubit]
+    assert json.loads(grouped_operators)[2] == [[operator]]
+
+
+def test_preprocess_optimized_away_qubit_expectation_value(estimator):
+    qasms, grouped_operators = estimator._preprocess(
+        'OPENQASM 3.0; include "stdgates.inc"; x $0;',
+        '[["Z 0 Z 1", 1.0]]',
+        ["cx", "id", "rz", "sx", "x", "reset", "delay", "measure"],
+        [7, 0],
+    )
+    circuit = qasm3.loads(qasms[0])
+    result = StatevectorSampler().run([circuit], shots=128).result()
+    counts = result[0].data[circuit.cregs[0].name].get_counts()
+
+    expectation, _ = estimator._postprocess(
+        [estimator_pb2.Counts(counts=counts)], grouped_operators
+    )
+
+    assert expectation == pytest.approx(-1.0)
+
+
+def test_preprocess_rejects_operator_outside_logical_qubits(estimator):
+    with pytest.raises(ParameterValueError, match="specified operator is invalid"):
+        estimator._preprocess(
+            'OPENQASM 3.0; include "stdgates.inc";',
+            '[["Z 1", 1.0]]',
+            ["cx", "id", "rz", "sx", "x", "reset", "delay", "measure"],
+            [7],
+        )
+
+
+def test_preprocess_canonicalizes_and_combines_duplicate_source_paulis(estimator):
+    qasm_code = (
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[2] q;\nh q[0];\n'
+    )
+    basis_gates = ["id", "rz", "sx", "x", "reset", "delay", "measure"]
+
+    _, grouped_operators_json = estimator._preprocess(
+        qasm_code,
+        '[["X 0", 1.5], ["X0", 2.5]]',
+        basis_gates,
+        [],
+    )
+
+    assert json.loads(grouped_operators_json) == [
+        [["X"]],
+        [[4.0]],
+        [["X 0"]],
+    ]
 
 
 class counts:

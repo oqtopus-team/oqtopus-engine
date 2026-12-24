@@ -36,11 +36,29 @@ def _collect_status_update_targets(job: Job) -> list[Job]:
     return resolve_repository_jobs(job)
 
 
-def _select_program(job: Job) -> str:
+def select_execution_program(job: Job) -> str:
+    """Return the program sent to the device for a job.
+
+    Args:
+        job: Job whose executed program is selected.
+
+    Returns:
+        The transpiled program, the combined multi-manual program, or the
+        original program, in that order.
+
+    Raises:
+        ValueError: If a multi-manual job has no combined program.
+
+    """
     transpile_result = job.transpile_result
-    if transpile_result is None or transpile_result.transpiled_program is None:
-        return job.program[0]  # type: ignore[index]
-    return transpile_result.transpiled_program
+    if transpile_result is not None and transpile_result.transpiled_program is not None:
+        return transpile_result.transpiled_program
+    if job.job_type == "multi_manual":
+        if job.combined_program is None:
+            message = "multi-manual job has no combined program"
+            raise ValueError(message)
+        return job.combined_program
+    return job.program[0]  # type: ignore[index]
 
 
 def _mark_ready_descendants_running(job: Job) -> None:
@@ -152,7 +170,7 @@ class DeviceGatewayStep(Step):
             job_request = qpu_pb2.CallJobRequest(  # type: ignore[attr-defined]
                 job_id=job.job_id,
                 shots=job.shots,
-                program=_select_program(job),
+                program=select_execution_program(job),
             )
             logger.info(
                 "CallJob request",

@@ -71,6 +71,36 @@ async def test_pre_process_ordinary_sampling_job_updates_its_own_status(
 
 
 @pytest.mark.asyncio
+async def test_pre_process_multi_manual_uses_untranspiled_combined_program(
+    gateway_step: DeviceGatewayStep,
+) -> None:
+    gctx = MagicMock()
+    gctx.job_repository.update_job_status_nowait = AsyncMock()
+    job = _make_job("multi_manual")
+    job.program = ["first program", "second program"]
+    job.combined_program = "combined program"
+
+    await gateway_step.pre_process(gctx, JobContext(), job)
+
+    assert gateway_step._stub.CallJob.call_args.args[0].program == "combined program"
+
+
+@pytest.mark.asyncio
+async def test_pre_process_multi_manual_rejects_missing_combined_program(
+    gateway_step: DeviceGatewayStep,
+) -> None:
+    gctx = MagicMock()
+    gctx.job_repository.update_job_status_nowait = AsyncMock()
+    job = _make_job("multi_manual")
+    job.combined_program = None
+
+    with pytest.raises(ValueError, match="multi-manual job has no combined program"):
+        await gateway_step.pre_process(gctx, JobContext(), job)
+
+    gateway_step._stub.CallJob.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_pre_process_internal_jobs_serialize_gateway_execution(
     gateway_step: DeviceGatewayStep,
 ) -> None:

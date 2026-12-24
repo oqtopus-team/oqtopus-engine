@@ -445,17 +445,35 @@ This prevents inconsistent pipeline states and provides clear diagnostics.
 
 ### 10.1 Local Terminal Status on Failure
 
-Beyond logging, each “safe call” wrapper (`_safe_call`, `_safe_handle_split`,
-`_safe_handle_join`, `_safe_buffer_put`) marks the failing Job — and any of
-its non-terminal descendants — `"failed"` locally before invoking the
-configured `PipelineExceptionHandler`, via `mark_job_terminal`
-(`framework/model.py`). This is a framework-level concern rather than a
-step's: an exception can originate outside any step (inside
-`_handle_split`, `_handle_join`, or a `Buffer.put()`), and only these four
-call sites can guarantee a Job is never processed again once caught, so
-only they are in a position to give it a terminal status. See §12.4 for
-how this pairs with the *succeeded* side, which is decided by steps
-instead, and why.
+Step execution, split, join, and buffer insertion failures all go through
+`PipelineExecutor._handle_failure`. Before calling the configured exception
+handler, the executor holds the pending-children lock and performs two
+operations for every affected Job:
+
+1. Mark the Job `failed` unless it is already `succeeded`, `failed`, or
+   `cancelled`.
+2. Remove its pending-children counter if present. A missing counter does
+   not stop propagation. For example, the last child has already removed
+   its parent's counter when `join_jobs` raises.
+
+The affected Jobs include the failing Job, the descendants stranded by its
+failure, and their ancestors. An MP Auto combined Job may contain children
+that retain their original parents. Cleanup follows those parent links too.
+The executor releases the lock before calling the exception handler with
+the original exception and Job. Repository updates remain the handler's
+responsibility.
+
+### 10.2 Sibling Execution and Late Joins
+
+A failed child prevents its ancestors from resuming. Other branches can
+finish their work, including their own joins. For example, if a sampling
+Job fails during qCxT execution, its estimation parent and the root Job
+fail. The other estimation Jobs can still aggregate their sampling results.
+The root never aggregates a partial set of estimates.
+
+A child that reaches JOIN after its failed or cancelled parent has stopped
+waiting returns without resuming the parent or reporting another exception.
+For any other parent status, a missing counter still raises a pipeline error.
 
 ## 11. Step History Tracking
 
@@ -686,7 +704,8 @@ update targets; it says nothing about the *local* `job.status` field on
 the Job that triggered the update. The two are decided independently:
 
 - A 1:1 or N:1 Job (§12.1) that owns, or resolves to, a repository entity
-  has its local status set at the same places its repository status is:
+  can also receive a local failure from the executor (§10.1). Repository
+  status updates are handled by
   `DeviceGatewayStep` (→ `"running"`), `JobRepositoryUpdateStep` (→
   `"succeeded"`/`"failed"`), `FailJobRepositoryHandler` (→ `"failed"`).
 - A 1:0 Job (an MP-auto-combined job) never reaches
@@ -705,7 +724,7 @@ definitively ended:
 - **Succeeded**: the step returning `JOIN`/`SPLIT_WITHOUT_JOIN` for a Job
   with no repository entity of its own marks it, since only that step's
   own domain logic knows its work is done at that point —
-  `EstimatorStep.post_process` for a split child reaching `JOIN`,
+  `EstimatorStep.post_process` or `QcxtStep.post_process` for a split child reaching `JOIN`,
   `MpAutoCombiningStep.post_process` for a combined job right before
   `SPLIT_WITHOUT_JOIN`. `PipelineExecutor` itself makes no decision here.
 - **Failed**: `PipelineExecutor`'s four “safe call” wrappers mark it

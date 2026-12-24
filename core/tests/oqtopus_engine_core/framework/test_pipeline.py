@@ -1575,7 +1575,7 @@ class FailingJoinOnPreStep(Step):
 async def test_safe_handle_join_failure_marks_child_failed_when_not_pre_marked():
     """No step currently returns JOIN in PRE_PROCESS, so that branch never
     pre-marks succeeded (unlike the POST_PROCESS JOIN branch). A join_jobs
-    failure there goes through _mark_job_and_descendants_failed with no
+    failure there goes through _handle_failure with no
     prior terminal status protecting it, so it actually flips to "failed".
     """
     pipeline = [SplitOnPreStep(), FailingJoinOnPreStep()]
@@ -1644,3 +1644,96 @@ async def test_cursor_below_zero_no_warning_when_terminal(caplog):
         )
 
     assert not any("terminal" in record.message.lower() for record in caplog.records)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [ErrorStep(), ErrorInPostStep(), RaisingSplitStep(), RaisingPutBuffer()],
+    ids=["pre", "post", "split", "buffer"],
+)
+async def test_nested_failure_cleans_every_ancestor(failure):
+    handler = FakeExceptionHandler()
+    executor = PipelineExecutor(
+        [SplitOnPreStep(), SplitOnPreStep(), SplitOnPreStep(), failure],
+        QueueBuffer(),
+        exception_handler=handler,
+    )
+    root = make_test_job("root")
+    executor._pending_children["unrelated"] = 2
+
+    await executor._run_from(
+        StepPhase.PRE_PROCESS, 0, make_test_global_context(), JobContext(), root
+    )
+
+    # All eight leaves fail independently, including siblings of failed jobs.
+    assert len(handler.calls) == 8
+    assert executor._pending_children == {"unrelated": 2}
+    for _, leaf in handler.calls:
+        assert leaf.status == "failed"
+        assert leaf.parent.status == "failed"
+        assert leaf.parent.parent.status == "failed"
+    assert root.status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_nested_join_failure_cleans_ancestors_after_inner_counter_removed():
+    handler = FakeExceptionHandler()
+    executor = PipelineExecutor(
+        [SplitOnPreStep(), SplitOnPreStep(), FailingJoinOnPostStep()],
+        QueueBuffer(),
+        exception_handler=handler,
+    )
+    root = make_test_job("root")
+
+    await executor._run_from(
+        StepPhase.PRE_PROCESS, 0, make_test_global_context(), JobContext(), root
+    )
+
+    assert [str(ex) for ex, _ in handler.calls] == ["join_jobs exploded"] * 2
+    assert not executor._pending_children
+    assert root.status == "failed"
+    for child in root.children:
+        assert child.status == "failed"
+        assert all(leaf.status == "succeeded" for leaf in child.children)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["failed", "cancelled", "running", "succeeded"])
+async def test_join_without_counter_only_ignores_failed_or_cancelled_parent(status):
+    executor = PipelineExecutor([], QueueBuffer())
+    parent = make_test_job("parent")
+    parent.status = status
+    child = make_test_job("child")
+    child.parent = parent
+    ctx = JobContext(parent=JobContext())
+    join = executor._handle_join(
+        JoinOnPostStep(), StepPhase.POST_PROCESS, -1, make_test_global_context(), ctx, child
+    )
+    if status in {"failed", "cancelled"}:
+        await join
+    else:
+        with pytest.raises(RuntimeError, match="no pending-children counter"):
+            await join
+    assert "joined" not in ctx.parent
+
+
+@pytest.mark.asyncio
+async def test_combined_failure_cleans_real_ancestors_without_failing_siblings():
+    executor = PipelineExecutor([ErrorStep()], QueueBuffer())
+    combined = make_test_job("combined")
+    root = make_test_job("root")
+    sibling = make_test_job("sibling")
+    leaf = make_test_job("leaf")
+    leaf.parent = sibling.parent = root
+    root.children = [leaf, sibling]
+    combined.children = [leaf]
+    executor._pending_children.update(root=2, sibling=1)
+
+    await executor._run_from(
+        StepPhase.PRE_PROCESS, 0, make_test_global_context(), JobContext(), combined
+    )
+
+    assert combined.status == leaf.status == root.status == "failed"
+    assert sibling.status == "CREATED"
+    assert executor._pending_children == {"sibling": 1}
