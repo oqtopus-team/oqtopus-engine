@@ -7,7 +7,11 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     import networkx as nx  # type: ignore[import-untyped]
 
-from oqtopus_engine_combiner.assignment.base import AssignmentMatch, validate_assignment
+from oqtopus_engine_combiner.assignment.base import (
+    AssignmentMatch,
+    AssignmentStrategyBase,
+    validate_assignment,
+)
 
 if TYPE_CHECKING:
     from oqtopus_engine_combiner.mp_auto import JobWithCircuitGraph
@@ -15,7 +19,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-class HeuristicAssignmentStrategy:
+class HeuristicAssignmentStrategy(AssignmentStrategyBase):
     """Embed circuits with greedy search plus bounded MRV backtracking."""
 
     name = "heuristic"
@@ -37,19 +41,23 @@ class HeuristicAssignmentStrategy:
         self,
         t: nx.Graph,
         jobs: list[JobWithCircuitGraph],
-        inferred_topology: nx.Graph | None = None,  # noqa: ARG002
+        inferred_topology: nx.Graph | None = None,
         *,
         idle_qubits_insertion_enabled: bool = False,
     ) -> list[AssignmentMatch]:
         """Find non-overlapping embeddings with heuristic search.
 
+        Args:
+            t: Target graph T representing the device connectivity.
+            jobs: Jobs whose circuit graphs are embedded in order.
+            inferred_topology: Position-completed device grid used to find
+                physically adjacent qubits for idle qubit insertion.
+            idle_qubits_insertion_enabled: Whether idle qubits insertion is enabled.
+
         Returns:
             A list of non-overlapping circuit-to-topology assignments.
 
         """
-        if idle_qubits_insertion_enabled:
-            message = "heuristic strategy does not support idle qubit insertion yet"
-            raise NotImplementedError(message)
         logger.debug("Starting assignment with heuristic strategy")
         # Hoist topology preprocessing outside the per-job embedding loop.
         edges = set(t.edges())
@@ -63,15 +71,42 @@ class HeuristicAssignmentStrategy:
             node: len(successors[node]) + len(predecessors[node]) for node in nodes
         }
         used: set[int] = set()
+        idle_nodes: set[int] = set()
         results: list[AssignmentMatch] = []
+
         for idx, job in enumerate(jobs):
+            g = job.circuit_graph
+
+            # Calculate idle nodes that should be avoided for mapping.
+            current_idle_nodes: set[int] = set()
+            if idle_qubits_insertion_enabled:
+                current_idle_nodes = (
+                    idle_nodes
+                    | self._calculate_idle_nodes_before_mapping(
+                        used, idle_nodes, inferred_topology, g
+                    )
+                )
+
             mapping = self._embed(
-                job.circuit_graph, edges, successors, predecessors, degree, nodes, used
+                g,
+                edges,
+                successors,
+                predecessors,
+                degree,
+                nodes,
+                used | current_idle_nodes,
             )
             if mapping is None:
                 continue
             if self._verify:
-                validate_assignment(t, job.circuit_graph, mapping, used)
+                validate_assignment(t, g, mapping, used, current_idle_nodes)
+
+            if idle_qubits_insertion_enabled:
+                idle_nodes.update(
+                    self._calculate_idle_nodes_after_mapping(
+                        used, idle_nodes, inferred_topology, g, mapping
+                    )
+                )
             used.update(mapping.values())
             results.append(
                 AssignmentMatch(idx, job.job_id, mapping, list(mapping.values()))

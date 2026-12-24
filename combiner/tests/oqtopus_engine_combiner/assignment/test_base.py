@@ -323,3 +323,18 @@ class TestValidateAssignment:
 
         with pytest.raises(AssertionError, match="overlaps previously used"):
             validate_assignment(t, g, mapping, used_before={1})
+
+    def test_mapping_using_idle_nodes_raises(self):
+        t = nx.DiGraph([(0, 1), (1, 2)])
+        g = nx.DiGraph([(0, 1)])
+        mapping = {0: 1, 1: 2}
+
+        with pytest.raises(AssertionError, match="idle qubits"):
+            validate_assignment(t, g, mapping, used_before=set(), idle_nodes={2})
+
+    def test_mapping_avoiding_idle_nodes_does_not_raise(self):
+        t = nx.DiGraph([(0, 1), (1, 2)])
+        g = nx.DiGraph([(0, 1)])
+        mapping = {0: 0, 1: 1}
+
+        validate_assignment(t, g, mapping, used_before=set(), idle_nodes={2})

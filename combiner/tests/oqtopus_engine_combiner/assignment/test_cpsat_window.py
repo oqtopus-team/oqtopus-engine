@@ -15,9 +15,9 @@ from oqtopus_engine_combiner.mp_auto import (  # type: ignore[import-untyped]
 
 from tests.oqtopus_engine_combiner.assignment.strategy_contract import (
     AssignmentStrategyContractTests,
-    IdleQubitsUnsupportedContractTests,
 )
 from tests.oqtopus_engine_combiner.topology_helpers import (
+    SIMPLE_1Q_QASM,
     SIMPLE_2Q_QASM,
     SIMPLE_3Q_QASM,
     make_grid_topology_with_defects,
@@ -25,19 +25,11 @@ from tests.oqtopus_engine_combiner.topology_helpers import (
 )
 
 
-class TestCpsatWindowAssignmentStrategy(
-    AssignmentStrategyContractTests, IdleQubitsUnsupportedContractTests
-):
+class TestCpsatWindowAssignmentStrategy(AssignmentStrategyContractTests):
     """Tests for CpsatWindowAssignmentStrategy.assign."""
 
     def build_strategy(self) -> CpsatWindowAssignmentStrategy:
         return CpsatWindowAssignmentStrategy()
-
-    def test_idle_qubits_insertion_avoids_neighboring_nodes(self):
-        # This test is intentionally left blank because the CPSAT window
-        # strategy does not support idle qubits insertion yet.
-        # Remove this function once idle qubits insertion is supported.
-        pass
 
     def test_name(self):
         assert CpsatWindowAssignmentStrategy().name == "cpsat-window"
@@ -63,6 +55,25 @@ class TestCpsatWindowAssignmentStrategy(
         results = CpsatWindowAssignmentStrategy(verify=True).assign(topology, [job])
 
         assert len(results) == 1
+
+    def test_assign_with_verify_and_idle_enabled_validates_mapping(self):
+        topology_json = make_grid_topology_with_defects()
+        topology = OptimalCircuitCombiner.create_topology_graph(topology_json)
+        inferred_topology = OptimalCircuitCombiner.create_device_grid_graph(
+            topology_json
+        )
+        jobs = [
+            JobWithCircuitGraph(job_id=f"job-{i}", program=program)
+            for i, program in enumerate(
+                [SIMPLE_2Q_QASM, SIMPLE_1Q_QASM, SIMPLE_3Q_QASM] * 4
+            )
+        ]
+
+        results = CpsatWindowAssignmentStrategy(verify=True).assign(
+            topology, jobs, inferred_topology, idle_qubits_insertion_enabled=True
+        )
+
+        assert len(results) >= 4
 
     def test_solve_windowed_breaks_after_max_seed_attempts(self):
         """No topology edges means every window collects only its own seed node."""

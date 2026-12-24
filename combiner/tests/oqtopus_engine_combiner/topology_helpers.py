@@ -36,6 +36,20 @@ SIMPLE_3Q_QASM = (
     "measure q[2] -> cbit[2];\n"
 )
 
+# q[2] only has single-qubit gates, so it is not an endpoint of a circuit graph edge.
+CX_WITH_1Q_ONLY_QUBIT_QASM = (
+    "OPENQASM 3;\n"
+    'include "stdgates.inc";\n'
+    "qubit[3] q;\n"
+    "bit[3] cbit;\n"
+    "h q[0];\n"
+    "cx q[0], q[1];\n"
+    "x q[2];\n"
+    "measure q[0] -> cbit[0];\n"
+    "measure q[1] -> cbit[1];\n"
+    "measure q[2] -> cbit[2];\n"
+)
+
 UNASSIGNABLE_3Q_QASM = (
     "OPENQASM 3;\n"
     'include "stdgates.inc";\n'

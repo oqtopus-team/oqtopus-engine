@@ -149,9 +149,20 @@ class AssignmentStrategyBase:
 
 
 def validate_assignment(
-    t: nx.Graph, g: nx.Graph, mapping: dict[int, int], used_before: set[int]
+    t: nx.Graph,
+    g: nx.Graph,
+    mapping: dict[int, int],
+    used_before: set[int],
+    idle_nodes: set[int] | None = None,
 ) -> None:
     """Validate a subgraph embedding when strategy verification is enabled.
+
+    Args:
+        t: Target graph T representing the device connectivity.
+        g: Circuit graph that was embedded.
+        mapping: Circuit-to-topology mapping to validate.
+        used_before: Topology nodes already used by earlier circuits.
+        idle_nodes: Topology nodes kept free as idle qubits for this circuit.
 
     Raises:
         AssertionError: If the mapping is not a valid non-overlapping embedding.
@@ -169,4 +180,7 @@ def validate_assignment(
         raise AssertionError(message)
     if set(mapping.values()).intersection(used_before):
         message = "mapping overlaps previously used topology nodes"
+        raise AssertionError(message)
+    if idle_nodes and set(mapping.values()).intersection(idle_nodes):
+        message = "mapping uses idle qubits reserved next to other circuits"
         raise AssertionError(message)

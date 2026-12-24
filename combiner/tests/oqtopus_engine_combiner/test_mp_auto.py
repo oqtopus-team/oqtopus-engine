@@ -238,9 +238,12 @@ class TestOptimalCircuitCombiner:
         assert "job-2" in assigned_ids  # The 1Q job should be assigned
         assert len(assigned_groups) == 1    # Only one group with the assignable job
 
-    def test_assign_circuits_with_idle_qubits_insertion_enabled(self):
+    @pytest.mark.parametrize("strategy", ["cpsat", "cpsat-window", "heuristic"])
+    def test_assign_circuits_with_idle_qubits_insertion_enabled(self, strategy):
         combiner = OptimalCircuitCombiner(
-            CombinerConfig(idle_qubits_insertion_enabled=True)
+            CombinerConfig(
+                idle_qubits_insertion_enabled=True, assignment_strategy=strategy
+            )
         )
         topology = make_linear_topology(7)
         jobs = [
@@ -252,6 +255,14 @@ class TestOptimalCircuitCombiner:
 
         assert set(assigned_ids) == {"job-1", "job-2"}
         assert len(assigned_groups) == 1
+        job1, job2 = assigned_groups[0]
+        nodes1 = set(job1.graph_matching_mapping.values())
+        nodes2 = set(job2.graph_matching_mapping.values())
+        grid = OptimalCircuitCombiner.create_device_grid_graph(topology)
+        assert not any(
+            (u in nodes1 and v in nodes2) or (u in nodes2 and v in nodes1)
+            for u, v in grid.edges()
+        )
 
     def test_assign_circuits_draws_debug_graph_when_enabled(self):
         combiner = OptimalCircuitCombiner()

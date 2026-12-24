@@ -7,7 +7,11 @@ from typing import TYPE_CHECKING
 import networkx as nx  # type: ignore[import-untyped]
 from ortools.sat.python import cp_model
 
-from oqtopus_engine_combiner.assignment.base import AssignmentMatch, validate_assignment
+from oqtopus_engine_combiner.assignment.base import (
+    AssignmentMatch,
+    AssignmentStrategyBase,
+    validate_assignment,
+)
 
 if TYPE_CHECKING:
     from oqtopus_engine_combiner.mp_auto import JobWithCircuitGraph
@@ -15,7 +19,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-class CpsatWindowAssignmentStrategy:
+class CpsatWindowAssignmentStrategy(AssignmentStrategyBase):
     """Solve CP-SAT on local windows of free topology nodes."""
 
     name = "cpsat-window"
@@ -39,19 +43,23 @@ class CpsatWindowAssignmentStrategy:
         self,
         t: nx.Graph,
         jobs: list[JobWithCircuitGraph],
-        inferred_topology: nx.Graph | None = None,  # noqa: ARG002
+        inferred_topology: nx.Graph | None = None,
         *,
         idle_qubits_insertion_enabled: bool = False,
     ) -> list[AssignmentMatch]:
         """Find circuit embeddings using local topology windows.
 
+        Args:
+            t: Target graph T representing the device connectivity.
+            jobs: Jobs whose circuit graphs are embedded in order.
+            inferred_topology: Position-completed device grid used to find
+                physically adjacent qubits for idle qubit insertion.
+            idle_qubits_insertion_enabled: Whether idle qubits insertion is enabled.
+
         Returns:
             A list of non-overlapping circuit-to-topology assignments.
 
         """
-        if idle_qubits_insertion_enabled:
-            message = "cpsat-window strategy does not support idle qubit insertion yet"
-            raise NotImplementedError(message)
         logger.debug("Starting assignment with cpsat-window strategy")
         # Hoist topology preprocessing outside the per-job loop.
         # The window search uses an undirected graph only to find local candidates;
@@ -62,10 +70,26 @@ class CpsatWindowAssignmentStrategy:
         undirected.add_edges_from(t_edges)
         all_nodes = sorted(t.nodes())
         used: set[int] = set()
+        idle_nodes: set[int] = set()
+
         results: list[AssignmentMatch] = []
         for idx, job in enumerate(jobs):
-            n_g = job.circuit_graph.number_of_nodes()
-            free = set(all_nodes) - used
+            g = job.circuit_graph
+            n_g = g.number_of_nodes()
+
+            # Calculate idle nodes that should be avoided for mapping.
+            current_idle_nodes: set[int] = set()
+            if idle_qubits_insertion_enabled:
+                current_idle_nodes = (
+                    idle_nodes
+                    | self._calculate_idle_nodes_before_mapping(
+                        used, idle_nodes, inferred_topology, g
+                    )
+                )
+
+            # Excluding idle nodes here keeps them out of both the local windows
+            # and the exact fallback.
+            free = set(all_nodes) - used - current_idle_nodes
             if not n_g or len(free) < n_g:
                 continue
             # Collapse duplicate MultiDiGraph edges to reduce table constraints.
@@ -75,12 +99,19 @@ class CpsatWindowAssignmentStrategy:
                 all_nodes,
                 free,
                 n_g,
-                sorted(set(job.circuit_graph.edges())),
+                sorted(set(g.edges())),
             )
             if mapping is None:
                 continue
             if self._verify:
-                validate_assignment(t, job.circuit_graph, mapping, used)
+                validate_assignment(t, g, mapping, used, current_idle_nodes)
+
+            if idle_qubits_insertion_enabled:
+                idle_nodes.update(
+                    self._calculate_idle_nodes_after_mapping(
+                        used, idle_nodes, inferred_topology, g, mapping
+                    )
+                )
             used.update(mapping.values())
             results.append(
                 AssignmentMatch(idx, job.job_id, mapping, list(mapping.values()))
