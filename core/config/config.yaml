@@ -101,6 +101,8 @@ di_container:
       monitor_interval_seconds: ${MP_AUTO_BUFFER_MONITOR_INTERVAL_SECONDS, 1}
       max_batch_size: ${MP_AUTO_BUFFER_MAX_BATCH_SIZE, 30}
       max_qsize_to_proceed: ${MP_AUTO_BUFFER_MAX_QSIZE_TO_PROCEED, 5}
+      max_circuit_width: ${MP_AUTO_BUFFER_MAX_CIRCUIT_WIDTH, null} # null = unlimited
+      max_circuit_depth: ${MP_AUTO_BUFFER_MAX_CIRCUIT_DEPTH, null} # null = unlimited
 
     # step configurations
     debug_step:

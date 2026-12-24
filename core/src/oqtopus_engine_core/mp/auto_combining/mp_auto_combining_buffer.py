@@ -68,6 +68,14 @@ class MpAutoCombiningBuffer(Buffer):
         max_qsize_to_proceed: The maximum output queue size to proceed with combination.
             If the output queue size exceeds this value, the buffer will wait for more
             jobs to accumulate in the input queue before proceeding with combination.
+        max_circuit_width: Upper limit of the circuit width
+            (`stats.after.n_used_qubits` of the transpile result) for combining.
+            Jobs exceeding it, or lacking the value, are passed through without
+            combining. None means no limit.
+        max_circuit_depth: Upper limit of the circuit depth (`stats.after.depth` of
+            the transpile result) for combining.
+            Jobs exceeding it, or lacking the value, are passed through without
+            combining. None means no limit.
 
     """
 
@@ -79,6 +87,8 @@ class MpAutoCombiningBuffer(Buffer):
         monitor_interval_seconds: float = 1,
         max_batch_size: int = 60,
         max_qsize_to_proceed: int = 5,
+        max_circuit_width: int | None = None,
+        max_circuit_depth: int | None = None,
         grpc_options: Sequence[tuple[str, Any]] | None = None,
     ) -> None:
         self._input_queue: asyncio.Queue = asyncio.Queue(maxsize=maxsize)
@@ -87,6 +97,15 @@ class MpAutoCombiningBuffer(Buffer):
         self._interval_seconds = monitor_interval_seconds
         self._max_batch_size = max_batch_size
         self._max_qsize_to_proceed = max_qsize_to_proceed
+
+        if max_circuit_width is not None and max_circuit_width < 0:
+            msg = f"max_circuit_width must be None or >= 0, got {max_circuit_width}"
+            raise ValueError(msg)
+        if max_circuit_depth is not None and max_circuit_depth < 0:
+            msg = f"max_circuit_depth must be None or >= 0, got {max_circuit_depth}"
+            raise ValueError(msg)
+        self._max_circuit_width = max_circuit_width
+        self._max_circuit_depth = max_circuit_depth
         self._stopped = asyncio.Event()
 
         self._channel = grpc.aio.insecure_channel(
@@ -150,6 +169,8 @@ class MpAutoCombiningBuffer(Buffer):
             extra={
                 "interval_seconds": self._interval_seconds,
                 "max_batch_size": self._max_batch_size,
+                "max_circuit_width": self._max_circuit_width,
+                "max_circuit_depth": self._max_circuit_depth,
             },
         )
         await self._run()
@@ -172,7 +193,11 @@ class MpAutoCombiningBuffer(Buffer):
 
             try:
                 # filter combinable jobs
-                combinable_jobs, uncombinable_jobs = filter_combinable_jobs(drained)
+                combinable_jobs, uncombinable_jobs = filter_combinable_jobs(
+                    drained,
+                    max_circuit_width=self._max_circuit_width,
+                    max_circuit_depth=self._max_circuit_depth,
+                )
 
                 combined_jobs, unassigned_jobs = await self._combine_by_pipeline_name(
                     combinable_jobs
@@ -573,6 +598,8 @@ def _group_by_pipeline_name(
 
 def filter_combinable_jobs(
     jobs: list[tuple[GlobalContext, JobContext, Job]],
+    max_circuit_width: int | None = None,
+    max_circuit_depth: int | None = None,
 ) -> tuple[
     list[tuple[GlobalContext, JobContext, Job]],
     list[tuple[GlobalContext, JobContext, Job]],
@@ -581,6 +608,8 @@ def filter_combinable_jobs(
 
     Args:
         jobs: List of `(GlobalContext, JobContext, Job)` tuples to filter.
+        max_circuit_width: Upper limit of the circuit width. None means no limit.
+        max_circuit_depth: Upper limit of the circuit depth. None means no limit.
 
     Returns:
         A tuple containing:
@@ -592,7 +621,7 @@ def filter_combinable_jobs(
     uncombinable_jobs = []
     for gctx, jctx, job in jobs:
         # TODO: Add evaluation if the job accepts combination or not  # noqa: TD002,TD003,FIX002,E501
-        if _is_combinable(job):
+        if _is_combinable(job, max_circuit_width, max_circuit_depth):
             combinable_jobs.append((gctx, jctx, job))
         else:
             uncombinable_jobs.append((gctx, jctx, job))
@@ -600,11 +629,17 @@ def filter_combinable_jobs(
     return combinable_jobs, uncombinable_jobs
 
 
-def _is_combinable(job: Job) -> bool:
+def _is_combinable(
+    job: Job,
+    max_circuit_width: int | None = None,
+    max_circuit_depth: int | None = None,
+) -> bool:
     """Check if a job is eligible for combination.
 
     Args:
         job: The job to check.
+        max_circuit_width: Upper limit of the circuit width. None means no limit.
+        max_circuit_depth: Upper limit of the circuit depth. None means no limit.
 
     Returns:
         True if the job can be combined, False otherwise.
@@ -620,12 +655,66 @@ def _is_combinable(job: Job) -> bool:
         return False
 
     # Do not combine jobs with initial_layout for the same reason as above.
-    if (job.transpiler_info.get("transpiler_options", {}) or {}).get(  # noqa: SIM103
+    if (job.transpiler_info.get("transpiler_options", {}) or {}).get(
         "initial_layout", None
     ) is not None:
         return False
 
+    # Check whether the job's circuit exceeds the width/depth limits.
+    if _exceeds_circuit_limits(job, max_circuit_width, max_circuit_depth):  # noqa: SIM103
+        return False
+
     return True
+
+
+def _exceeds_circuit_limits(
+    job: Job,
+    max_circuit_width: int | None,
+    max_circuit_depth: int | None,
+) -> bool:
+    """Check whether the job's circuit exceeds the width/depth limits.
+
+    Both values are taken from `stats["after"]` of the transpile result set by
+    the tranqu step: the width is `n_used_qubits` (the number of qubits used
+    by the transpiled circuit) and the depth is `depth`. If a limit is set but
+    the corresponding value is not available, the job is treated as exceeding
+    the limit.
+
+    Args:
+        job: The job to check.
+        max_circuit_width: Upper limit of the circuit width. None means no limit.
+        max_circuit_depth: Upper limit of the circuit depth. None means no limit.
+
+    Returns:
+        True if the circuit exceeds either limit, False otherwise.
+
+    """
+    after_stats: dict[str, Any] = {}
+    if job.transpile_result is not None:
+        after_stats = job.transpile_result.stats.get("after") or {}
+
+    return _exceeds_limit(
+        after_stats.get("n_used_qubits"), max_circuit_width
+    ) or _exceeds_limit(after_stats.get("depth"), max_circuit_depth)
+
+
+def _exceeds_limit(value: int | None, limit: int | None) -> bool:
+    """Check whether a value exceeds its limit.
+
+    Args:
+        value: The value to check. None means the value is not available.
+        limit: The upper limit. None means no limit.
+
+    Returns:
+        False if there is no limit. Otherwise, True if the value is not
+        available or is greater than the limit, False otherwise.
+
+    """
+    if limit is None:
+        return False
+    if value is None:
+        return True
+    return value > limit
 
 
 def create_combined_job(
