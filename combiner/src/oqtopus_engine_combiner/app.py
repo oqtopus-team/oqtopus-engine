@@ -16,7 +16,7 @@ from opentelemetry import trace
 from oqtopus_util.config import load_config, setup_logging
 from qiskit import QuantumCircuit
 
-from oqtopus_engine_combiner.mp_auto import OptimalCircuitCombiner
+from oqtopus_engine_combiner.mp_auto import CombinerConfig, OptimalCircuitCombiner
 from oqtopus_engine_combiner.observability import setup_observability
 from oqtopus_engine_core.interfaces.combiner_interface.v1.combiner_pb2 import (  # type: ignore[attr-defined]
     DESCRIPTOR,
@@ -82,8 +82,8 @@ class CircuitCombiner(CombinerServiceServicer):
 
     """
 
-    def __init__(self, *, idle_qubits_insertion_enabled: bool = False) -> None:
-        self._idle_qubits_insertion_enabled = idle_qubits_insertion_enabled
+    def __init__(self, config: CombinerConfig | None = None) -> None:
+        self._config = config or CombinerConfig()
 
     def Combine(  # noqa: N802
         self,
@@ -284,14 +284,15 @@ class CircuitCombiner(CombinerServiceServicer):
 
         with tracer.start_as_current_span("combiner.OptimalCombine") as span:
             try:
-                # deal with request JSON-array
+                # device_info is not logged because it can affect performance when large
                 logger.info(
                     "start optimal_combine_circuit",
                     extra={
-                        "request": request,
+                        "programs": request.programs,
                     },
                 )
 
+                # deal with request JSON-array
                 jobs = self.deal_with_request_programs(programs=request.programs)
                 if span.is_recording():
                     span.set_attribute("combiner.num_input_circuits", len(jobs))
@@ -302,11 +303,15 @@ class CircuitCombiner(CombinerServiceServicer):
                     },
                 )
                 device_info = json.loads(request.device_info)
+                logger.debug(
+                    "parsed device_info",
+                    extra={
+                        "topology_n_qubits": device_info.get("n_qubits"),
+                    },
+                )
 
                 combined_groups = []
-                combiner = OptimalCircuitCombiner(
-                    idle_qubits_insertion_enabled=self._idle_qubits_insertion_enabled
-                )
+                combiner = OptimalCircuitCombiner(self._config)
                 # assign qubits to each circuit and create groups to be combined
                 assigned_ids, assigned_groups = combiner.assign_circuits(
                     jobs=jobs, device_info=device_info
@@ -489,12 +494,35 @@ def serve(config_yaml_path: str, logging_yaml_path: str) -> None:
         config_yaml["combiner"].get("idle_qubits_insertion_enabled") or "false"
     )
     idle_qubits_insertion_enabled = str_idle_qubits_insertion_enabled.lower() == "true"
+    assignment_strategy = str(
+        config_yaml["combiner"].get("assignment_strategy") or "cpsat"
+    )
+    heuristic_mode = str(config_yaml["combiner"].get("heuristic_mode") or "backtrack")
+    heuristic_max_backtracks = int(
+        config_yaml["combiner"].get("heuristic_max_backtracks") or 1000
+    )
+    window_multiplier = int(config_yaml["combiner"].get("window_multiplier") or 4)
+    min_window = int(config_yaml["combiner"].get("min_window") or 32)
+    verify_assignment = (
+        str(config_yaml["combiner"].get("verify_assignment") or "false").lower()
+        == "true"
+    )
     grpc_options = config_yaml["proto"].get("grpc_options") or []
 
     # create the gRPC server
     server = create_server(max_workers, grpc_options)
     add_CombinerServiceServicer_to_server(
-        CircuitCombiner(idle_qubits_insertion_enabled=idle_qubits_insertion_enabled),
+        CircuitCombiner(
+            CombinerConfig(
+                idle_qubits_insertion_enabled=idle_qubits_insertion_enabled,
+                assignment_strategy=assignment_strategy,
+                heuristic_mode=heuristic_mode,
+                heuristic_max_backtracks=heuristic_max_backtracks,
+                window_multiplier=window_multiplier,
+                min_window=min_window,
+                verify_assignment=verify_assignment,
+            )
+        ),
         server,
     )
 
@@ -510,6 +538,7 @@ def serve(config_yaml_path: str, logging_yaml_path: str) -> None:
             "address": address,
             "max_workers": max_workers,
             "idle_qubits_insertion_enabled": idle_qubits_insertion_enabled,
+            "assignment_strategy": assignment_strategy,
         },
     )
 

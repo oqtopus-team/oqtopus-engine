@@ -8,8 +8,10 @@ from oqtopus_engine_core.framework.context import GlobalContext, JobContext
 from oqtopus_engine_core.framework.model import Device, Job, TranspileResult
 from oqtopus_engine_core.mp.auto_combining.mp_auto_combining_buffer import (
     MpAutoCombiningBuffer,
+    _exceeds_circuit_limits,  # noqa: PLC2701
     _group_by_pipeline_name,  # noqa: PLC2701
     create_combined_job,
+    filter_combinable_jobs,
 )
 
 SAMPLE_PROGRAM = """OPENQASM 3;
@@ -226,3 +228,118 @@ async def test_combine_jobs_skips_upload_when_job_is_estimation_child() -> None:
         }
     finally:
         await buffer.stop()
+
+
+def _make_job_with_stats(stats: dict | None, job_id: str = "j") -> Job:
+    """Create a job whose transpile_result has the given stats.
+
+    None means the job has no transpile_result at all. The transpiler_lib is
+    set so that only the circuit limits decide whether the job is combinable.
+    """
+    job = make_test_job(job_id)
+    job.transpiler_info = {"transpiler_lib": "qiskit"}
+    if stats is not None:
+        job.transpile_result = TranspileResult(
+            transpiled_program=SAMPLE_PROGRAM,
+            stats=stats,
+            virtual_physical_mapping={},
+        )
+    return job
+
+
+def _after(**after_stats: int) -> dict:
+    """Build transpile stats with the given values under "after"."""
+    return {"after": after_stats}
+
+
+@pytest.mark.parametrize(
+    ("stats", "max_width", "max_depth", "expected"),
+    [
+        # No limits: never exceeds, even without stats.
+        pytest.param(None, None, None, False, id="no-limits-no-transpile-result"),
+        pytest.param(
+            _after(n_used_qubits=100, depth=1000),
+            None,
+            None,
+            False,
+            id="no-limits-large-circuit",
+        ),
+        # Width limit only.
+        pytest.param(_after(n_used_qubits=4), 5, None, False, id="width-below"),
+        pytest.param(_after(n_used_qubits=5), 5, None, False, id="width-equal"),
+        pytest.param(_after(n_used_qubits=6), 5, None, True, id="width-above"),
+        pytest.param(
+            _after(n_used_qubits=4, depth=1000),
+            5,
+            None,
+            False,
+            id="width-only-ignores-depth",
+        ),
+        # Depth limit only.
+        pytest.param(_after(depth=9), None, 10, False, id="depth-below"),
+        pytest.param(_after(depth=10), None, 10, False, id="depth-equal"),
+        pytest.param(_after(depth=11), None, 10, True, id="depth-above"),
+        pytest.param(
+            _after(n_used_qubits=100, depth=9),
+            None,
+            10,
+            False,
+            id="depth-only-ignores-width",
+        ),
+        # Both limits: exceeding either one is enough.
+        pytest.param(
+            _after(n_used_qubits=5, depth=10), 5, 10, False, id="both-within"
+        ),
+        pytest.param(
+            _after(n_used_qubits=6, depth=10), 5, 10, True, id="both-width-above"
+        ),
+        pytest.param(
+            _after(n_used_qubits=5, depth=11), 5, 10, True, id="both-depth-above"
+        ),
+        # A limit is set but its value is unavailable: treated as exceeding.
+        pytest.param(None, 5, None, True, id="width-no-transpile-result"),
+        pytest.param(None, None, 10, True, id="depth-no-transpile-result"),
+        pytest.param({"after": None}, 5, None, True, id="width-after-is-none"),
+        pytest.param(_after(depth=1), 5, None, True, id="width-key-missing"),
+        pytest.param(_after(n_used_qubits=1), None, 10, True, id="depth-key-missing"),
+    ],
+)
+def test_exceeds_circuit_limits(
+    stats: dict | None,
+    max_width: int | None,
+    max_depth: int | None,
+    expected: bool,  # noqa: FBT001
+) -> None:
+    """A job exceeds the limits when a set limit is passed or its value is
+    missing; a None limit means no limit, and a value equal to the limit is
+    within it.
+    """
+    job = _make_job_with_stats(stats)
+
+    assert _exceeds_circuit_limits(job, max_width, max_depth) is expected
+
+
+def test_filter_combinable_jobs_applies_circuit_limits() -> None:
+    """Jobs within both limits are combinable; exceeding either one is not."""
+    gctx = make_test_global_context()
+    jobs = [
+        _make_job_with_stats(_after(n_used_qubits=5, depth=10), job_id="within"),
+        _make_job_with_stats(_after(n_used_qubits=6, depth=10), job_id="too-wide"),
+        _make_job_with_stats(_after(n_used_qubits=5, depth=11), job_id="too-deep"),
+    ]
+
+    combinable, uncombinable = filter_combinable_jobs(
+        [(gctx, JobContext(), job) for job in jobs],
+        max_circuit_width=5,
+        max_circuit_depth=10,
+    )
+
+    assert [item[2].job_id for item in combinable] == ["within"]
+    assert [item[2].job_id for item in uncombinable] == ["too-wide", "too-deep"]
+
+
+@pytest.mark.parametrize("name", ["max_circuit_width", "max_circuit_depth"])
+def test_buffer_rejects_negative_circuit_limit(name: str) -> None:
+    """A negative limit is a configuration error, not "no limit"."""
+    with pytest.raises(ValueError, match=f"{name} must be None or >= 0"):
+        MpAutoCombiningBuffer(**{name: -1})
